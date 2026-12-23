@@ -243,8 +243,10 @@ test("a card taken face down and played as another one still counts as gone from
   m.send([10005], [30013, [m.card(50, 7, 4, 2)], decks({ 1000: 5, 2000: 40 })]);
   m.send([30013, [m.card(62, 0, 4, 2, {}, 2000)], decks({ 1000: 4 })]);
   m.send([30013, [m.card(62, 9, 1, 8, {}, 2000)]]);
+  m.send([30005, [{ ...m.card(70, 9, 3, 16), CreatorCardId: 5 }], decks({ 1000: 5 })]);   // our own new one of the same name
   m.send([30013, [m.card(62, 9, 6, 1, {}, 2000)]]);
-  assert.match(check(m), /deck diff 0/);
+  assert.equal(left(m, "9"), 1);
+  assert.match(check(m), /1 unknown left.*deck diff 0/);
 });
 
 test("our draw in an item with both decks, our count not known before", () => {

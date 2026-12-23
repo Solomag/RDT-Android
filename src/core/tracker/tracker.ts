@@ -63,7 +63,7 @@ export class Tracker {
   private uidZone = new Map<number, number>();
   private uidKey = new Map<number, string>();
   private drawnUid = new Map<number, string>();
-  private unknownLeftUid = new Map<number, boolean>();
+  private unknownLeftUid = new Map<number, boolean>();            // false: seen since, but as a card the deck had none of
   private unknownLeftZone = new Map<number, number>();
   private viewFromDeck = new Map<number, boolean>();
   private unknownEntered = 0;
@@ -113,7 +113,6 @@ export class Tracker {
   private deckCounts = new Map<number, number>();                // player -> cards in their deck, by the server
   private itemDecks = new Set<number>();                          // the players whose deck the current item takes cards from
   private stateOut = new Map<string, number>();                  // row -> own cards of the deck list a full state shows outside the deck
-  private gapLeft = 0;                                            // own cards that left the deck while no messages came
   private deckRefreshedBy = new Set<string>();                    // what changed face-down cards of the own deck, not in the table
   private saved = "";                                             // a snapshot of an earlier stream, maybe of this match
   private ownState = new Map<number, [number, string]>();        // own card uid -> [queue it came in, its attribute label]
@@ -243,7 +242,6 @@ export class Tracker {
       this.oppBackToHandUid, this.earlierUid, this.stolenUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
       this.banishedUid, this.goneUid, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
     this.deckRefreshedBy.clear();
-    this.gapLeft = 0;
     this.unknownEntered = 0;
     this.pendingAssemble = 0; this.assembledSeq = -1;
     this.reconciled = 0;
@@ -410,12 +408,13 @@ export class Tracker {
     }
 
     const creator: number = card.CreatorCardId;
-    if (owner !== local && cardId !== 0 && !this.replayingPast && this.unknownLeftUid.has(uid)) {
+    if (owner !== local && cardId !== 0 && !this.replayingPast && this.unknownLeftUid.get(uid) === true) {
       if (this.inOurDeck(cardId) > 0 || this.unknownEntered > 0) {
         this.unknownLeftUid.delete(uid);
         this.unknownLeftZone.delete(uid);
         this.stolenFromOurDeck(uid, cardId);
-      } else if (!this.nonDeckUid.has(uid)) {   // changed since it was taken: which card of ours it was stays unknown
+      } else {   // changed since it was taken: which card of ours it was stays unknown
+        this.unknownLeftUid.set(uid, false);
         this.nonDeckUid.set(uid, true);
         inc(this.opponentCreated, this.keyOf(cardId));
         this.log(`Events: ${this.label(this.keyOf(cardId))} uid=${uid} (${typeName}) was taken from our deck as another card`);
@@ -499,10 +498,12 @@ export class Tracker {
     if (cardId !== 0 && !changed) {
       key = this.keyOf(cardId);
       this.uidKey.set(uid, key);
-      if (this.unknownLeftUid.has(uid) && (this.inOurDeck(cardId) > 0 || this.unknownEntered > 0)) {   // else it was changed since
-        this.unknownLeftUid.delete(uid);
-        this.unknownLeftZone.delete(uid);
-        this.markLeft(uid, key, "identified later");
+      if (this.unknownLeftUid.get(uid) === true) {
+        if (this.inOurDeck(cardId) > 0 || this.unknownEntered > 0) {
+          this.unknownLeftUid.delete(uid);
+          this.unknownLeftZone.delete(uid);
+          this.markLeft(uid, key, "identified later");
+        } else this.unknownLeftUid.set(uid, false);   // changed since
       }
     } else key = this.uidKey.get(uid);
 
@@ -512,7 +513,7 @@ export class Tracker {
     const known = lastZone !== undefined;
     const wasInDeck = known
       ? lastZone === ZoneDeck || (lastZone === ZoneView && this.viewFromDeck.has(uid))
-      : this.incrementalState ? zone === ZoneDeck || creator === 0 && this.gapLeft > 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.moreOutThanTracked(key)
+      : this.incrementalState ? zone === ZoneDeck || creator === 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.moreOutThanTracked(key)
       : !fromTheirs && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
         (type === TypeFullGameState && creator === 0) ||
         // a card of the deck shown or changed there for the first time; a new one is created (30005) or moved in
@@ -534,7 +535,6 @@ export class Tracker {
       this.log(`Events: ${this.label(key)} uid=${uid} (${typeName}) is the same card destroyed in the deck, not counted again`);
       return;
     }
-    if (wasInDeck && !inDeck && this.incrementalState && this.gapLeft > 0) this.gapLeft--;
     if (wasInDeck && !inDeck) this.ownLeftInQueue++;
     else if (!wasInDeck && inDeck) this.ownEnteredInQueue++;
     const fullRow = key !== undefined ? this.rowById!.get(key) : undefined;
@@ -1005,12 +1005,10 @@ export class Tracker {
 
   // A state in the middle of a tracked match (a reconnect, the end of the mulligan): the tracking knows more than the
   // state (what was created, banished, played, changed in the deck), so it goes on; only cards that left the deck while
-  // no messages came are taken from the state, as many as the server's deck count says.
+  // no messages came are taken from the state; the server's deck count settles the rest.
   private continueFromState(state: any, local: number) {
     this.pastHistoryQueue = state.HistoryQueue;
     this.fullStateInQueue = true;
-    const count = this.stateDeckCount(state, local);
-    this.gapLeft = count >= 0 ? Math.max(0, this.trackedInDeck() - count) : 0;
     const drawnLast = (card: any) => (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
     const cards = this.stateCards(state).sort((a, b) => drawnLast(a) - drawnLast(b));
     this.stateOut.clear();
@@ -1021,7 +1019,7 @@ export class Tracker {
     }
     this.incrementalState = true;
     try { for (const card of cards) this.onHistoryCard(card, TypeFullGameState, "FullGameState", local); }
-    finally { this.incrementalState = false; this.gapLeft = 0; }
+    finally { this.incrementalState = false; }
     this.alignToState(state, local);
     this.publish();
     this.log(`Events: full game state during the match (${cards.length} cards), checked against the tracking, deck not recounted`);

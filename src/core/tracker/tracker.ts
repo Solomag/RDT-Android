@@ -3,6 +3,7 @@
 // compares them ("UI deck", "UI opp", "CHECK:"). Input: decoded HistoryQueue objects (proto/decode.ts or the phone adapter).
 // Not ported yet (no effect on a replay): clock, pools.txt restore, stats/upload, opponent profiles and deck library choices.
 import { Cards, CardMeta } from "./cards";
+import { costChangeIn, isCostChanger, isOwnCostCard, selfReturnCost } from "./costcards";
 
 export class OverlayRow {
   Id = ""; Name = ""; Color = ""; Cost = -1; Category = 1; Unique = false; Prophecy = false;
@@ -37,9 +38,8 @@ const KeywordAttributes = [28, 29, 30, 31, 46, 47, 48, 70];
 const KeywordEnum = ["Charge", "Taunt", "Cover", "Deathtouch", "Breakthrough", "Ward", "Regenerate", "Drain"];
 const KeywordShown = ["Charge", "Guard", "Cover", "Lethal", "Breakthrough", "Ward", "Regenerate", "Drain"];
 const AttrManaCost = 22, AttrAttack = 24, AttrMaxHealth = 25;
-const SelfCostText = /(^|[.!]\s*)(This card |This creature )?Costs \d+ (less|more)\b/;
+const EnchantmentStandard = 2;
 const StatBuffText = /\+(\d+)\/\+(\d+)/;
-const CostChangeText = /costs?\s+(\d+)\s+(more|less)|([+-])(\d+)\s+(?:magicka\s+)?cost|(increase|raise|reduce|decrease|lower)s?\s+(?:its|their|the)?\s*cost\s+by\s+(\d+)/i;
 
 const inc = <K>(m: Map<K, number>, k: K, by = 1) => m.set(k, (m.get(k) ?? 0) + by);
 const ordinal = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -112,7 +112,6 @@ export class Tracker {
   private serverCountVersion = 0; private stateCountVersion = 0;
   private selfReturnLevel = new Map<number, number>();
   private selfReturnsByKey = new Map<string, number>();
-  private selfCost = new Map<string, boolean>();
   private ownCost = new Map<number, number>();
   private oppBackToHand = new Map<string, number>();
   private oppBackToHandUid = new Map<number, boolean>();
@@ -506,18 +505,13 @@ export class Tracker {
       if (!actor) return;
       const text = actor.Text.replace(/<[^>]+>/g, "");
       const self = this.keyOf(actorId) === key;
-      if (self && (!entering || text.toLowerCase().indexOf("deck") < 0)) return;
+      const known = self ? selfReturnCost(String(actorId)) : undefined;
+      if (self && (!entering || (known === undefined && text.toLowerCase().indexOf("deck") < 0))) return;
       const m = StatBuffText.exec(text);
-      const c = self ? CostChangeText.exec(text) : null;
-      if (!m && !c) {
+      const costDelta = known ?? (self ? costChangeIn(text) : 0);
+      if (!m && costDelta === 0) {
         if (entering) this.log(`Events: deck card ${this.label(key)} uid=${uid} entered via ${actor.Name} (${typeName}), no change found in its text`);
         return;
-      }
-      let costDelta = 0;
-      if (c) {
-        if (c[1] !== undefined) costDelta = Number(c[1]) * (c[2].toLowerCase() === "less" ? -1 : 1);
-        else if (c[4] !== undefined) costDelta = Number(c[4]) * (c[3] === "-" ? -1 : 1);
-        else { const verb = c[5].toLowerCase(); costDelta = Number(c[6]) * (verb === "increase" || verb === "raise" ? 1 : -1); }
       }
       let level = 1;
       if (self) {
@@ -534,7 +528,7 @@ export class Tracker {
         this.selfReturnsByKey.set(key, level);
       }
       const found: string[] = [];
-      if (c) {
+      if (costDelta !== 0) {
         const baseCostNow = this.cards.baseAttribute(key, "ManaCost");
         if (baseCostNow >= 0) found.push(`cost ${Math.max(0, baseCostNow + costDelta * level)}`);
       }
@@ -552,32 +546,36 @@ export class Tracker {
       this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${inferred} (from the text of ${actor.Name}, ${typeName}${self ? `, return ${level}` : ""})`);
       return;
     }
-    const label = this.attributeLabel(names, values, key);
+    const label = this.attributeLabel(card, names, values, key);
     if (this.deckMods.get(uid) === label) return;
     if (label.length === 0) { this.deckMods.delete(uid); return; }
     this.deckMods.set(uid, label);
     this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${label}`);
   }
 
-  // PC HasSelfCostText: the card's own text sets its cost (Alduin: "Costs 2 less for each Dragon in your discard
-  // pile."), so a different cost is not a modification. English card text only.
-  private hasSelfCostText(id: string): boolean {
-    const cached = this.selfCost.get(id);
-    if (cached !== undefined) return cached;
-    const info = this.cards.info(id);
-    if (!info) return false;
-    const result = SelfCostText.test(info.Text.replace(/<[^>]+>/g, " ").trim());
-    this.selfCost.set(id, result);
-    return result;
+  // The card's own text sets its cost (Alduin: "Costs 2 less for each Dragon in your discard pile."), so a different
+  // cost alone is not a modification. The server lists who enchanted the card: another card's cost change still counts.
+  // By card ids, so in any language (the PC goes by the English text and hides other cards' changes too).
+  private onlyOwnCostChange(card: any, key: string): boolean {
+    if (!isOwnCostCard(key, this.cards.info(key))) return false;
+    if ((card.BaseOverrideAttributeName ?? []).includes(AttrManaCost)) return false;
+    let own = false;
+    for (const e of card.Enchantments ?? []) {
+      if (e.Type !== EnchantmentStandard) continue;
+      const source = String(e.SourceCardId);
+      if (this.keyOf(e.SourceCardId) === key) own = true;
+      else if (isCostChanger(source, this.cards.info(source))) return false;
+    }
+    return own;
   }
 
-  private attributeLabel(names: number[], values: number[], id: string): string {
+  private attributeLabel(card: any, names: number[], values: number[], id: string): string {
     const attributes = new Map<number, number>();
     for (let i = 0; i < names.length; i++) attributes.set(names[i], values[i]);
     const parts: string[] = [];
     const baseCost = this.cards.baseAttribute(id, "ManaCost");
     const cost = attributes.get(AttrManaCost);
-    if (cost !== undefined && baseCost >= 0 && cost !== baseCost && !this.hasSelfCostText(id)) parts.push(`cost ${cost}`);
+    if (cost !== undefined && baseCost >= 0 && cost !== baseCost && !this.onlyOwnCostChange(card, id)) parts.push(`cost ${cost}`);
     const baseAttack = this.cards.baseAttribute(id, "Attack"), baseHealth = this.cards.baseAttribute(id, "MaxHealth");
     let attack = attributes.get(AttrAttack), health = attributes.get(AttrMaxHealth);
     if ((attack !== undefined || health !== undefined) && baseAttack >= 0 && baseHealth >= 0) {
@@ -603,7 +601,7 @@ export class Tracker {
       if (predicted.length > 0 && predicted.length > left) this.uidZone.set(predicted[0], ZoneHand);
       return;
     }
-    const actual = modCore(this.attributeLabel(names, values, key));
+    const actual = modCore(this.attributeLabel(card, names, values, key));
     const modified = this.predictedDeckUids(key);
     let matched = 0;
     for (const u of modified) if (modCore(this.deckMods.get(u)) === actual) { matched = u; break; }

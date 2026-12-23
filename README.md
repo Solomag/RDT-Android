@@ -21,7 +21,7 @@ RDT is an optional module of the [TESL Reborn Android port](https://github.com/s
 The module is signed. The port checks the signature, file size, hash and version before it runs a download, and refuses anything that doesn't match.
 
 ## Status
-Active development. Current release: 11 (module 0.8.1). Tap the game's own deck icon (the card icon in the right-hand column, yours or the opponent's) to open that side's list, and tap it again to close it, like on PC. The working log is [docs/plan.md](docs/plan.md) (in Russian).
+Active development. Current release: 12 (module 0.8.2). Tap the game's own deck icon (the card icon in the right-hand column, yours or the opponent's) to open that side's list, and tap it again to close it, like on PC. The working log is [docs/plan.md](docs/plan.md) (in Russian).
 
 ## Roadmap
 **Done**

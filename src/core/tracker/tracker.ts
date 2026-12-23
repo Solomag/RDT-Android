@@ -1,10 +1,11 @@
 // The tracking core, ported from the PC tracker (RebornDeckTracker/Match/MatchTracker.Events.cs, .Deck.cs, .Opponent.cs,
 // .Replay.cs snapshot/CHECK, .Picker.cs DeckEntries). Same state, same rules, same log lines where the golden bench
 // compares them ("UI deck", "UI opp", "CHECK:"). Input: decoded HistoryQueue objects (proto/decode.ts or the phone adapter).
-// Not ported yet (no effect on a replay): clock, pools.txt restore, stats/upload, opponent profiles and deck library choices.
+// The state across a reconnect is kept by snapshot/restore below (the PC's pools.txt, other means).
+// Not ported yet (no effect on a replay): clock, stats/upload, opponent profiles and deck library choices.
 import { Cards, CardMeta } from "./cards";
 import { isCostChanger, isOwnCostCard } from "./costcards";
-import { addDelta, assembledBuff, buffMatches, DeckBuff, DeckBuffs, deltaLabel, TriggerAssemble, TriggerPilfer, TriggerSummon, TypeConsume } from "./deckbuffs";
+import { addDelta, assembledBuff, buffMatches, DeckBuff, DeckBuffs, DeckTransforms, deltaLabel, gainedKeywords, SharesKeywords, TriggerAssemble, TriggerPilfer, TriggerSummon, TypeConsume } from "./deckbuffs";
 
 export class OverlayRow {
   Id = ""; Name = ""; Color = ""; Cost = -1; Category = 1; Unique = false; Prophecy = false;
@@ -28,7 +29,7 @@ export interface TrackerEnv {
 
 const ZoneCreatureBoard = 1, ZoneBoard = 5, ZoneAvatarBoard = 2, ZoneDeck = 3, ZoneHand = 4, ZoneView = 15, ZoneRemoveFromGame = 7, ZoneDeathrattle = 17;
 const ZoneAvatarDeck = 10, ZoneAvatarCemetery = 11, ZoneHeroPowerBoard = 12;
-const ZoneTypeDeck = 2;
+const ZoneTypeDeck = 2, ZoneTypeNone = 16;
 const TypeFullCardRefresh = 30025, TypeFullGameState = 11, TypeGameEnd = 10002, TypeTurnStart = 10005, TypePlayCard = 10007;
 const TypeDrawForMulligan = 30072, TypeCreateToken = 30005, TypeTransformCard = 30018, TypeChangeCard = 30050, TypeRedrawForMulligan = 30073;
 const TypeAddToDiscard = 30077;
@@ -87,6 +88,7 @@ export class Tracker {
   private headerActor = 0;
   private queueStartCount = -1; private ownLeftInQueue = 0; private ownEnteredInQueue = 0;
   private oppFromDeck: [number, number, string][] = [];
+  private stolenUid = new Map<number, boolean>();                 // left our deck to the opponent, by the item's deck count
   private queueTrace: string[] = [];
   private diedToDiscard = new Map<string, number>();
   private diedToDeathrattle = new Map<string, number>();
@@ -108,11 +110,15 @@ export class Tracker {
   private buffedBy = new Map<number, number>();
   private reconciled = 0; private fakeUnknownUid = 0;
   private fullStateInQueue = false;
-  private syncAfterState = false;
-  private serverCountVersion = 0; private stateCountVersion = 0;
+  private deckCounts = new Map<number, number>();                // player -> cards in their deck, by the server
+  private itemDecks = new Set<number>();                          // the players whose deck the current item takes cards from
+  private stateOut = new Map<string, number>();                  // row -> own cards of the deck list a full state shows outside the deck
+  private gapLeft = 0;                                            // own cards that left the deck while no messages came
+  private deckRefreshedBy = new Set<string>();                    // what changed face-down cards of the own deck, not in the table
+  private saved = "";                                             // a snapshot of an earlier stream, maybe of this match
   private ownState = new Map<number, [number, string]>();        // own card uid -> [queue it came in, its attribute label]
   private queueSeq = 0;
-  private wideMods = new Map<string, [number, number, number]>(); // row -> attack, health, cost of its unseen copies in the deck
+  private wideMods = new Map<string, [number, number, number, string[]]>(); // row -> attack, health, cost, keywords of its unseen copies in the deck
   private pendingAssemble = 0; private assembledSeq = -1;         // Assemble picks not seen on a Factotum yet; the header of the last one seen
   private oppBackToHand = new Map<string, number>();
   private oppBackToHandUid = new Map<number, boolean>();
@@ -175,7 +181,7 @@ export class Tracker {
       if (info) {
         row.Cost = info.Cost;
         row.Color = info.Colors;
-        row.Category = info.Type.startsWith("Creature") ? 0 : info.Type.startsWith("Item") ? 3 : info.Type.startsWith("Support") ? 2 : 1;
+        row.Category = this.cards.category(id);
       }
     }
     return row;
@@ -234,8 +240,10 @@ export class Tracker {
   private resetCardEvents() {
     for (const m of [this.uidZone, this.uidKey, this.drawnUid, this.unknownLeftUid, this.unknownLeftZone, this.viewFromDeck, this.deckMods,
       this.ownState, this.wideMods, this.buffedBy, this.cardIds, this.opponentSeen, this.oppBackToHand,
-      this.oppBackToHandUid, this.earlierUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
+      this.oppBackToHandUid, this.earlierUid, this.stolenUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
       this.banishedUid, this.goneUid, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
+    this.deckRefreshedBy.clear();
+    this.gapLeft = 0;
     this.unknownEntered = 0;
     this.pendingAssemble = 0; this.assembledSeq = -1;
     this.reconciled = 0;
@@ -250,6 +258,7 @@ export class Tracker {
     this.resetCardEvents();
     this.lastSnapshot = [new Map(), new Map()];
     this.serverDeckCount = -1;
+    this.deckCounts.clear();
     this.opponentUid = 0; this.opponentName = ""; this.opponentHuman = false; this.opponentAiId = 0;
     this.opponentColors = [];
     this.firstPlayer = this.turnStarts = 0;
@@ -260,7 +269,7 @@ export class Tracker {
   }
 
   // isPast: the live adapter's verdict that this queue is the reconnect's past history (same object as the full state's
-  // HistoryQueue); without it the object identity decides, which a replay never matches (like the PC replay).
+  // HistoryQueue); a replay decodes it anew, so there the content decides (the PC replay counts that history twice).
   processQueue(queue: any, isPast?: boolean) {
     const local = this.local;
     if (local <= 0) { this.log("Events: local player id unknown"); return; }
@@ -271,7 +280,7 @@ export class Tracker {
     this.queueTrace = [];
     this.diedToDiscard.clear();
     this.diedToDeathrattle.clear();
-    this.replayingPast = isPast ?? (this.pastHistoryQueue != null && queue === this.pastHistoryQueue);
+    this.replayingPast = isPast ?? (this.pastHistoryQueue != null && sameQueue(queue, this.pastHistoryQueue));
     if (this.replayingPast) {
       this.pastHistoryQueue = null;
       this.log("Events: history before the reconnect, already in the game state (own deck not recounted)");
@@ -279,19 +288,16 @@ export class Tracker {
       return;
     }
     this.processQueueItems(queue, local);
+    this.resolveStolenFromDeck(local);
     let drop = this.queueStartCount >= 0 && this.serverDeckCount >= 0 ? this.queueStartCount - this.serverDeckCount - this.ownLeftInQueue + this.ownEnteredInQueue : 0;
     if (this.fullStateInQueue) drop = 0;
-    if (drop !== 0 && this.oppFromDeck.length === 0 && this.traceDumps < 20) {
+    if (drop !== 0 && this.traceDumps < 20) {
       this.traceDumps++;
       this.log(`Events: server deck changed by ${this.serverDeckCount - this.queueStartCount} but we saw ${this.ownLeftInQueue} left / ${this.ownEnteredInQueue} entered; card events: ${this.queueTrace.join("; ")}`);
     }
-    this.resolveStolenFromDeck(local);
-    if (drop !== 0 && this.oppFromDeck.length === 0) this.reconcile(drop);
+    if (drop !== 0) this.reconcile(drop);
     if (!this.fullStateInQueue) this.liveEventsSeen = true;
     this.fullStateInQueue = false;
-    // The past history of a reconnect (FullGameState.HistoryQueue) reaches AddHistoryQueue as its own message; live, the
-    // adapter passes that same object, so `queue === pastHistoryQueue` spots it. A replay decodes every chunk anew and
-    // never matches, exactly like the PC replay (ParseFrom gives new objects).
   }
 
   private reconcile(drop: number) {
@@ -314,6 +320,7 @@ export class Tracker {
     for (const item of queue?.Queue ?? []) {
       if (!item) continue;
       const type = item.Type;
+      this.itemDecks.clear();
       if (type === TypeFullGameState && this.replayingPast) { this.log("Events: old game state in the reconnect history skipped"); continue; }
       if (type === TypeFullGameState) { this.applyFullGameState(item.FullGameState, local); continue; }
       for (const player of item.MatchIntroPlayers ?? []) if (player) this.onIntroPlayer(player, local);
@@ -323,10 +330,7 @@ export class Tracker {
         if (acting === local) this.deckBuffsAtTurnStart(local);
         if (this.firstPlayer === 0) this.firstPlayer = acting;
       } else if (type === TypePlayCard) this.plays.push([acting, item.ActorCardNetUid]);
-      for (const player of item.AffectedPlayersArray ?? []) {
-        if (!player || !player.ValidDeckCount) continue;
-        if (player.PlayerUid === local) { this.serverDeckCount = player.DeckCardCount; this.serverCountVersion++; }
-      }
+      this.readDeckCounts(item, local);
       if (type >= 10000 && type < 20000) { this.headerActor = item.ActorCardNetUid; this.headerSeq++; this.deckBuffOfHeader(item, local); }
       else if (type === 20000) this.headerActor = 0;
       const typeName = String(type);
@@ -334,6 +338,23 @@ export class Tracker {
       if (type === TypeConsume) this.deckBuffOfConsume(item, local);
       if (type === TypeGameEnd && !this.replayingPast) this.onGameEnd();
     }
+  }
+
+  // An item that moves a card carries the new count of the deck it came from (a turn start sometimes both players')
+  private readDeckCounts(item: any, local: number) {
+    if (this.replayingPast) return;   // old counts; the state before the history had the current ones
+    const fewer: number[] = [];
+    let allKnown = true;
+    for (const player of item.AffectedPlayersArray ?? []) {
+      if (!player || !player.ValidDeckCount) continue;
+      const uid = player.PlayerUid, before = this.deckCounts.get(uid);
+      this.itemDecks.add(uid);
+      if (before === undefined) allKnown = false;
+      else if (player.DeckCardCount < before) fewer.push(uid);
+      this.deckCounts.set(uid, player.DeckCardCount);
+      if (uid === local) this.serverDeckCount = player.DeckCardCount;
+    }
+    if (allKnown && this.itemDecks.size > 1 && fewer.length > 0) this.itemDecks = new Set(fewer);
   }
 
   private onIntroPlayer(player: any, local: number) {
@@ -389,6 +410,25 @@ export class Tracker {
     }
 
     const creator: number = card.CreatorCardId;
+    if (owner !== local && cardId !== 0 && !this.replayingPast && this.unknownLeftUid.has(uid)) {
+      if (this.inOurDeck(cardId) > 0 || this.unknownEntered > 0) {
+        this.unknownLeftUid.delete(uid);
+        this.unknownLeftZone.delete(uid);
+        this.stolenFromOurDeck(uid, cardId);
+      } else if (!this.nonDeckUid.has(uid)) {   // changed since it was taken: which card of ours it was stays unknown
+        this.nonDeckUid.set(uid, true);
+        inc(this.opponentCreated, this.keyOf(cardId));
+        this.log(`Events: ${this.label(this.keyOf(cardId))} uid=${uid} (${typeName}) was taken from our deck as another card`);
+      }
+    }
+    const fromTheirs = owner === local && !this.uidZone.has(uid) && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 && this.itemDecks.size > 0 && !this.itemDecks.has(local);
+    if (fromTheirs && cardId !== 0 && !this.nonDeckUid.has(uid)) {
+      const taken = this.keyOf(cardId);
+      this.nonDeckUid.set(uid, true);
+      inc(this.myCreated, taken);
+      this.opponentSeen.set(taken, true);
+      this.log(`Events: own non-deck card ${this.label(taken)} uid=${uid} (${typeName}, from the opponent's deck)`);
+    }
     const previousOwner = this.uidOwner.get(uid);
     const stolen = previousOwner !== undefined && previousOwner !== owner;
     this.uidOwner.set(uid, owner);
@@ -427,7 +467,20 @@ export class Tracker {
         inc(this.oppBackToHand, back);
         this.log(`Events: opponent card ${this.label(back)} uid=${uid} back to hand (${typeName}, from zone type ${previousZoneType})`);
       }
-      if (cardId !== 0 && type !== TypeFullGameState && !this.replayingPast && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0) {
+      const fromDeck = type !== TypeFullGameState && !this.replayingPast && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0;
+      if (fromDeck && this.itemDecks.has(local) && !this.itemDecks.has(owner) && !this.stolenUid.has(uid)) {
+        this.stolenUid.set(uid, true);
+        this.ownLeftInQueue++;
+        if (cardId !== 0) this.stolenFromOurDeck(uid, cardId);
+        else {
+          this.unknownLeftUid.set(uid, true);
+          this.unknownLeftZone.set(uid, zone);
+          for (const r of this.deckRows!) r.Sure = 0;
+          this.log(`Events: unknown card left our deck to the opponent uid=${uid} (${typeName})`);
+        }
+        return;
+      }
+      if (cardId !== 0 && fromDeck && !this.itemDecks.has(owner)) {
         this.oppFromDeck.push([uid, cardId, typeName]);
         return;
       }
@@ -446,7 +499,11 @@ export class Tracker {
     if (cardId !== 0 && !changed) {
       key = this.keyOf(cardId);
       this.uidKey.set(uid, key);
-      if (this.unknownLeftUid.delete(uid)) { this.unknownLeftZone.delete(uid); this.markLeft(uid, key, "identified later"); }
+      if (this.unknownLeftUid.has(uid) && (this.inOurDeck(cardId) > 0 || this.unknownEntered > 0)) {   // else it was changed since
+        this.unknownLeftUid.delete(uid);
+        this.unknownLeftZone.delete(uid);
+        this.markLeft(uid, key, "identified later");
+      }
     } else key = this.uidKey.get(uid);
 
     if (key !== undefined) this.rememberState(card, uid, key, type);
@@ -455,12 +512,16 @@ export class Tracker {
     const known = lastZone !== undefined;
     const wasInDeck = known
       ? lastZone === ZoneDeck || (lastZone === ZoneView && this.viewFromDeck.has(uid))
-      : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
-        (type === TypeFullGameState && creator === 0 && !this.incrementalState);
+      : this.incrementalState ? zone === ZoneDeck || creator === 0 && this.gapLeft > 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.moreOutThanTracked(key)
+      : !fromTheirs && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
+        (type === TypeFullGameState && creator === 0) ||
+        // a card of the deck shown or changed there for the first time; a new one is created (30005) or moved in
+        (zone === ZoneDeck && creator === 0 && card.PreviousGameZoneType === ZoneTypeNone && type !== TypeCreateToken);
     const inDeck = zone === ZoneDeck || (zone === ZoneView && wasInDeck);
     if (zone === ZoneView && wasInDeck) this.viewFromDeck.set(uid, true); else this.viewFromDeck.delete(uid);
     if (type === TypeFullCardRefresh && (!known || lastZone === zone)) {
       this.uidZone.set(uid, zone);
+      if (inDeck && cardId === 0) this.onDeckRefresh();
       if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, typeName, false);
       return;
     }
@@ -473,6 +534,7 @@ export class Tracker {
       this.log(`Events: ${this.label(key)} uid=${uid} (${typeName}) is the same card destroyed in the deck, not counted again`);
       return;
     }
+    if (wasInDeck && !inDeck && this.incrementalState && this.gapLeft > 0) this.gapLeft--;
     if (wasInDeck && !inDeck) this.ownLeftInQueue++;
     else if (!wasInDeck && inDeck) this.ownEnteredInQueue++;
     const fullRow = key !== undefined ? this.rowById!.get(key) : undefined;
@@ -510,12 +572,15 @@ export class Tracker {
     const before = this.ownState.get(uid)?.[1] ?? "";   // nothing sent yet: an unmodified card
     this.ownState.set(uid, [this.queueSeq, label]);
     const buff = type === 30016 || type === 30079 || type === 30048 || type === 30083;   // buff, keyword; one or several cards
+    if (buff && this.cards.info(key)?.Name === SharesKeywords) {
+      const gained = gainedKeywords(before, label).filter(w => !this.wideMods.get(key)?.[3].includes(w));
+      if (gained.length > 0) this.applyDeckBuff({ card: SharesKeywords, on: "keyword", scope: "sameCard", attack: 0, health: 0, cost: 0, keywords: gained }, key);
+    }
     if (!buff || this.pendingAssemble === 0 || this.assembledSeq === this.headerSeq || !this.cards.races(key).includes("Factotum")) return;
     this.pendingAssemble--;
     this.assembledSeq = this.headerSeq;
     const picked = assembledBuff(before, label, this.cards.baseAttribute(key, "ManaCost"));
-    if (picked.attack || picked.health || picked.cost) this.applyDeckBuff(picked, null);
-    else this.log(`Events: Assemble pick seen on ${this.label(key)} uid=${uid}: a keyword, not shown on the deck rows`);
+    if (picked.attack || picked.health || picked.cost || picked.keywords!.length > 0) this.applyDeckBuff(picked, null);
   }
 
   // A card entering the deck face down comes without attributes, but it keeps its uid and the server sends its changed
@@ -539,15 +604,22 @@ export class Tracker {
 
   // ---- deck-wide buffs (deckbuffs.ts) ----
 
-  private deckBuffOf(uid: number, local: number): DeckBuff | undefined {
+  private ownCardName(uid: number, local: number): string | undefined {
     const id = this.cardIds.get(uid);
-    if (this.replayingPast || id === undefined || this.uidOwner.get(uid) !== local) return undefined;
-    const name = this.cards.info(String(id))?.Name;
-    return DeckBuffs.find(b => b.card === name);
+    return this.replayingPast || id === undefined || this.uidOwner.get(uid) !== local ? undefined : this.cards.info(String(id))?.Name;
+  }
+
+  private deckBuffOf(uid: number, local: number): DeckBuff | undefined {
+    const name = this.ownCardName(uid, local);
+    return name === undefined ? undefined : DeckBuffs.find(b => b.card === name);
   }
 
   private deckBuffOfHeader(item: any, local: number) {
     if (item.EffectTriggerType === TriggerAssemble && !this.replayingPast && this.uidOwner.get(this.headerActor) === local) { this.pendingAssemble++; return; }
+    if (item.EffectTriggerType === TriggerSummon) {
+      const name = this.ownCardName(this.headerActor, local);
+      if (name !== undefined && DeckTransforms.includes(name)) { this.transformDeck(name); return; }
+    }
     const buff = this.deckBuffOf(this.headerActor, local);
     if (buff && (buff.on === "summon" && item.EffectTriggerType === TriggerSummon || buff.on === "pilfer" && item.EffectTriggerType === TriggerPilfer))
       this.applyDeckBuff(buff, null);
@@ -579,20 +651,53 @@ export class Tracker {
       if (!buffMatches(this.cards, buff, row.Id, target)) continue;
       hit.push(row.Name);
       const baseCost = this.cards.baseAttribute(row.Id, "ManaCost");
+      const gained = { ...buff, keywords: this.notOwnKeywords(row.Id, buff.keywords ?? []) };
       for (const [uid, zone] of this.uidZone) {
-        if (zone !== ZoneDeck || this.uidKey.get(uid) !== row.Id || this.buffedBy.get(uid) === this.headerSeq) continue;
-        this.buffedBy.set(uid, this.headerSeq);
-        this.deckMods.set(uid, addDelta(this.deckMods.get(uid), buff, baseCost));
+        if (zone !== ZoneDeck || this.uidKey.get(uid) !== row.Id || buff.on !== "keyword" && this.buffedBy.get(uid) === this.headerSeq) continue;
+        if (buff.on !== "keyword") this.buffedBy.set(uid, this.headerSeq);
+        this.deckMods.set(uid, addDelta(this.deckMods.get(uid), gained, baseCost));
       }
-      const sum = this.wideMods.get(row.Id) ?? [0, 0, 0];
-      this.wideMods.set(row.Id, [sum[0] + buff.attack, sum[1] + buff.health, sum[2] + buff.cost]);
+      const sum = this.wideMods.get(row.Id) ?? [0, 0, 0, []];
+      this.wideMods.set(row.Id, [sum[0] + buff.attack, sum[1] + buff.health, sum[2] + buff.cost, [...new Set([...sum[3], ...buff.keywords ?? []])]]);
     }
-    this.log(`Events: deck-wide ${buff.card}${target !== null ? ` (consumed ${this.label(target)})` : ""}: ${deltaLabel(buff.attack, buff.health, buff.cost, -1)} to ${hit.join(", ") || "no row"}`);
+    this.log(`Events: deck-wide ${buff.card}${target !== null ? ` (consumed ${this.label(target)})` : ""}: ${deltaLabel(buff.attack, buff.health, buff.cost, -1, buff.keywords)} to ${hit.join(", ") || "no row"}`);
   }
 
   private wideLabel(key: string): string {
     const sum = this.wideMods.get(key);
-    return sum ? deltaLabel(sum[0], sum[1], sum[2], this.cards.baseAttribute(key, "ManaCost")) : "";
+    if (!sum) return "";
+    return deltaLabel(sum[0], sum[1], sum[2], this.cards.baseAttribute(key, "ManaCost"), this.notOwnKeywords(key, sum[3]));
+  }
+
+  private notOwnKeywords(key: string, words: string[]): string[] {
+    return words.filter(w => !this.cards.baseFlag(key, KeywordEnum[KeywordShown.indexOf(w)]));
+  }
+
+  // The whole deck became random cards: every row is out, as many unknown cards are in
+  private transformDeck(by: string) {
+    let turned = 0;
+    for (const row of this.deckRows ?? []) {
+      turned += row.RawRemaining;
+      row.Drawn = Math.max(row.Drawn, row.Total);
+      row.Copies = row.Sure = 0;
+    }
+    this.unknownEntered += turned - this.unknownLeftUid.size;   // those had left already, only their row was not known
+    this.unknownLeftUid.clear(); this.unknownLeftZone.clear();
+    for (const [uid, zone] of [...this.uidZone]) if (zone === ZoneDeck) { this.uidKey.delete(uid); this.deckMods.delete(uid); }
+    this.wideMods.clear();
+    this.log(`Events: ${by} turned the ${turned} card(s) of the deck into random ones`);
+  }
+
+  // The server names the face-down cards an effect changed (by uid), not what they are or what they got. The top card's
+  // buffs (Cheesemancer, Bishop of the Hour ...) come only like this, so they cannot be shown on a row.
+  private onDeckRefresh() {
+    const actor = this.cardIds.get(this.headerActor);
+    if (actor === undefined) return;
+    const name = this.cards.info(String(actor))?.Name;
+    if (name === undefined || DeckBuffs.some(b => b.card === name) || DeckTransforms.includes(name)) return;
+    if (this.deckRefreshedBy.has(name)) return;
+    this.deckRefreshedBy.add(name);
+    this.log(`Events: ${name} changed face-down card(s) of the own deck, which ones is not known`);
   }
 
   private unseenInDeck(row: OverlayRow): number {
@@ -660,7 +765,7 @@ export class Tracker {
       this.log(`MODCHECK ok: ${this.label(key)} ${how} as '${actual}' as predicted (deck uid ${matched})`);
       return;
     }
-    const wide = this.wideLabel(key);
+    const wide = modCore(this.wideLabel(key));
     if (wide.length > 0 && (wide === actual || actual.length === 0)) {
       this.log(wide === actual ? `MODCHECK ok: ${this.label(key)} ${how} as '${actual}' as predicted (deck-wide)`
         : `MODCHECK MISMATCH: ${this.label(key)} ${how} unmodified, predicted deck-wide '${wide}'`);
@@ -671,7 +776,12 @@ export class Tracker {
         this.log(`MODCHECK MISMATCH: ${this.label(key)} ${how} unmodified, predicted only ${this.predictedLabels(modified)}`);
       return;
     }
-    this.log(`MODCHECK MISMATCH: ${this.label(key)} ${how} as '${actual}', predicted ${modified.length > 0 ? this.predictedLabels(modified) : "no change"}`);
+    if (modified.length === 0 && wide.length === 0) {
+      // a draw effect (Karthspire Scout), an aura or a top-card buff: nothing said this copy was changed in the deck
+      this.log(`Events: ${this.label(key)} ${how} as '${actual}', no change in the deck known${this.deckRefreshedBy.size > 0 ? ` (face-down cards were changed by ${[...this.deckRefreshedBy].join(", ")})` : ""}`);
+      return;
+    }
+    this.log(`MODCHECK MISMATCH: ${this.label(key)} ${how} as '${actual}', predicted ${modified.length > 0 ? this.predictedLabels(modified) : `deck-wide '${wide}'`}`);
     if (modified.length > 0) this.uidZone.set(modified[0], ZoneHand);
   }
 
@@ -723,6 +833,14 @@ export class Tracker {
     return false;
   }
 
+  private stolenFromOurDeck(uid: number, cardId: number) {
+    const key = this.keyOf(cardId);
+    this.nonDeckUid.set(uid, true);
+    inc(this.opponentCreated, key);
+    this.markLeft(uid, key, "stolen from the deck by the opponent");
+    this.markGone(uid, key, "stolen from the deck");
+  }
+
   private resolveStolenFromDeck(_local: number) {
     if (this.oppFromDeck.length === 0) return;
     let stolen = this.queueStartCount >= 0 && this.serverDeckCount >= 0 ? this.queueStartCount - this.serverDeckCount - this.ownLeftInQueue + this.ownEnteredInQueue : 0;
@@ -731,10 +849,8 @@ export class Tracker {
       const key = this.keyOf(cardId);
       if (stolen > 0 && this.inOurDeck(cardId) > 0) {
         stolen--;
-        this.nonDeckUid.set(uid, true);
-        inc(this.opponentCreated, key);
-        this.markLeft(uid, key, "stolen from the deck by the opponent");
-        this.markGone(uid, key, "stolen from the deck");
+        this.ownLeftInQueue++;
+        this.stolenFromOurDeck(uid, cardId);
         continue;
       }
       if (!this.opponentSeen.has(key)) {
@@ -769,6 +885,7 @@ export class Tracker {
       row.Total++;
       if (this.unknownEntered > 0) this.unknownEntered--;
     }
+    if (row.Drawn >= row.Total && this.unknownEntered > 0) { row.Total++; this.unknownEntered--; }   // an unknown card that had entered
     row.Drawn++;
     this.versionLeft(row, 1);
     if (row.Sure > 0) row.Sure--;
@@ -825,19 +942,10 @@ export class Tracker {
 
   private applyFullGameState(state: any, local: number) {
     if (!state) return;
-    if (this.liveEventsSeen && this.debugCommands.size > 0) {
-      this.pastHistoryQueue = state.HistoryQueue;
-      this.fullStateInQueue = true;
-      this.syncAfterState = true;
-      this.stateCountVersion = this.serverCountVersion;
-      let seenCards = 0;
-      this.incrementalState = true;
-      try { for (const card of this.stateCards(state)) { this.onHistoryCard(card, TypeFullGameState, "FullGameState", local); seenCards++; } }
-      finally { this.incrementalState = false; }
-      this.publish();
-      this.log(`Events: full game state during the match (${seenCards} cards), checked against the tracking, deck not recounted`);
-      return;
-    }
+    if (this.opponentUid === 0) for (const p of state.PlayerStates ?? []) if (p?.Player && p.Player.PlayerUid !== local) this.opponentUid = p.Player.PlayerUid;
+    if (state.DuringMulligan) this.saved = "";   // a new match
+    // before the first turn the board tells everything; the snapshot goes first, other messages may come before the state
+    if (!state.DuringMulligan && (this.restore(state, local) || this.liveEventsSeen && this.turnStarts > 0)) { this.continueFromState(state, local); return; }
     const keep: OverlayRow[] = [];
     for (const row of this.deckRows!) {
       if (row.Start <= 0) { this.rowById!.delete(row.Id); continue; }
@@ -845,18 +953,13 @@ export class Tracker {
       keep.push(row);
     }
     this.deckRows = keep;
-    const wide = [...this.wideMods], picks = this.pendingAssemble;   // the state does not tell what face-down cards got
     this.resetCardEvents();
-    for (const [key, sum] of wide) this.wideMods.set(key, sum);
-    this.pendingAssemble = picks;
     if (!state.DuringMulligan && this.turnStarts === 0) {
       this.turnStarts = 1;
       if (this.firstPlayer === 0) { this.resumed = true; this.firstPlayer = -1; }
     }
     this.pastHistoryQueue = state.HistoryQueue;
     this.fullStateInQueue = true;
-    this.syncAfterState = true;
-    this.stateCountVersion = this.serverCountVersion;
     let cards = 0, inDeck = 0;
     for (const card of this.stateCards(state)) {
       this.onHistoryCard(card, TypeFullGameState, "FullGameState", local);
@@ -864,14 +967,125 @@ export class Tracker {
       const position = card.CurrentPosition;
       if (position && position.OwningPlayerUid === local && position.GameZoneName === ZoneDeck) inDeck++;
     }
-    // RestorePools: a replay never restores the live match's saved pools
     this.publish();
     if (inDeck > this.trackedTotal) {
       this.unknownEntered += inDeck - this.trackedTotal;
       this.log(`Events: ${inDeck - this.trackedTotal} card(s) in the deck not in the deck list (shuffled in before the reconnect)`);
     }
     this.log(`Events: full game state received (${cards} cards, ${inDeck} in our deck), deck recounted from the board`);
+    if (!state.DuringMulligan) this.alignToState(state, local);
   }
+
+  private stateDeckCount(state: any, local: number): number {
+    for (const p of state.PlayerStates ?? []) if (p?.Player?.PlayerUid === local && p.Player.ValidDeckCount) return p.Player.DeckCardCount;
+    return -1;
+  }
+
+  // A card that died in the gap has a new uid: it is the one drawn before, unless the state shows more of them
+  private moreOutThanTracked(key: string): boolean {
+    return (this.stateOut.get(key) ?? 0) > (this.rowById!.get(key)?.Drawn ?? 0);
+  }
+
+  // Cards the tracking has in the deck, whatever they are
+  private trackedInDeck(): number {
+    let n = this.unknownEntered - this.unknownLeftUid.size;
+    for (const row of this.deckRows ?? []) n += row.RawRemaining;
+    return n;
+  }
+
+  // The state has no cards of the deck, only their number
+  private alignToState(state: any, local: number) {
+    const count = this.stateDeckCount(state, local);
+    if (count < 0) return;
+    this.serverDeckCount = count;
+    this.deckCounts.set(local, count);
+    const off = this.trackedInDeck() - count;
+    if (off !== 0) this.reconcile(off);
+  }
+
+  // A state in the middle of a tracked match (a reconnect, the end of the mulligan): the tracking knows more than the
+  // state (what was created, banished, played, changed in the deck), so it goes on; only cards that left the deck while
+  // no messages came are taken from the state, as many as the server's deck count says.
+  private continueFromState(state: any, local: number) {
+    this.pastHistoryQueue = state.HistoryQueue;
+    this.fullStateInQueue = true;
+    const count = this.stateDeckCount(state, local);
+    this.gapLeft = count >= 0 ? Math.max(0, this.trackedInDeck() - count) : 0;
+    const drawnLast = (card: any) => (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
+    const cards = this.stateCards(state).sort((a, b) => drawnLast(a) - drawnLast(b));
+    this.stateOut.clear();
+    for (const card of cards) {
+      const position = card.CurrentPosition;
+      if (!position || !card.CardId || position.OwningPlayerUid !== local || position.GameZoneName === ZoneDeck) continue;
+      if (card.CreatorCardId === 0 && !this.nonDeckUid.has(card.CardNetUid)) inc(this.stateOut, this.keyOf(card.CardId));
+    }
+    this.incrementalState = true;
+    try { for (const card of cards) this.onHistoryCard(card, TypeFullGameState, "FullGameState", local); }
+    finally { this.incrementalState = false; this.gapLeft = 0; }
+    this.alignToState(state, local);
+    this.publish();
+    this.log(`Events: full game state during the match (${cards.length} cards), checked against the tracking, deck not recounted`);
+  }
+
+  // ---- the match across a restart of the game or a new connection ----
+
+  private deckSignature(): string {
+    return (this.deckRows ?? []).filter(r => r.Start > 0).map(r => `${r.Id}x${r.Start}`).sort().join(" ");
+  }
+
+  // Everything the server does not send again, as text; "" while there is nothing worth keeping
+  snapshot(): string {
+    if (!this.deckRows || this.gameEnded) return "";
+    if (this.turnStarts === 0) return this.saved;   // the offered one, until a state decides about it
+    const maps: any = {}, values: any = {}, self = this as any;
+    for (const name of SavedMaps) maps[name] = [...self[name]];
+    for (const name of SavedValues) values[name] = self[name];
+    const rows = this.deckRows.map(r => [r.Id, r.Start, r.Total, r.Drawn, r.Copies, r.Gone, r.Sure, [...r.VersionDrawn]]);
+    return JSON.stringify({ v: 1, local: this.local, deck: this.deckSignature(), rows, maps, values,
+      refreshed: [...this.deckRefreshedBy], oppDeck: this.oppDeck ? [...this.oppDeck] : null });
+  }
+
+  // Kept until the first full state shows whether it is the same match
+  offerSnapshot(text: string) { this.saved = text; }
+
+  private restore(state: any, local: number): boolean {
+    const text = this.saved;
+    this.saved = "";
+    if (text.length === 0) return false;
+    try {
+      const s = JSON.parse(text);
+      if (s.v !== 1 || s.local !== local || s.deck !== this.deckSignature()) return false;
+      // The same match: its cards still have the same uids. Avatars have the same ones in every match, they say nothing.
+      const known = new Map<number, number>(s.maps.cardIds), avatars = new Map<number, boolean>(s.maps.avatarUid);
+      let same = 0, other = 0;
+      for (const card of this.stateCards(state)) {
+        const before = known.get(card.CardNetUid);
+        if (!card.CardId || before === undefined || avatars.has(card.CardNetUid)) continue;
+        if (before === card.CardId) same++; else other++;
+      }
+      if (same < 3 || same <= other * 3) { this.log(`Events: the saved match is another one (${same} same cards, ${other} different)`); return false; }
+      const self = this as any;
+      const opponentUid = this.opponentUid;
+      this.resetCardEvents();
+      for (const name of SavedMaps) for (const [k, v] of s.maps[name]) self[name].set(k, v);
+      for (const name of SavedValues) self[name] = s.values[name];
+      if (this.opponentUid === 0) this.opponentUid = opponentUid;
+      for (const name of s.refreshed) this.deckRefreshedBy.add(name);
+      this.oppDeck = s.oppDeck ? new Map(s.oppDeck) : null;
+      for (const [id, start, total, drawn, copies, gone, sure, versions] of s.rows) {
+        const row = this.rowById!.get(id) ?? this.addRow(id, this.label(id), this.cards.meta(id));
+        row.Start = start; row.Total = total; row.Drawn = drawn; row.Copies = copies; row.Gone = gone; row.Sure = sure;
+        row.VersionDrawn = new Map(versions);
+      }
+      this.liveEventsSeen = true;
+      this.log(`Events: the match goes on from the saved tracking (${same} cards agree)`);
+      return true;
+    } catch (e) {
+      this.log(`Events: saved match not usable (${e})`);
+      return false;
+    }
+  }
+
 
   private onGameEnd() {
     // replay: only the check; live recording, stats and upload come with the phone UI (M5)
@@ -1155,6 +1369,19 @@ export class Tracker {
     }
     return uids.join(",");
   }
+}
+
+// The tracker's fields a snapshot keeps: maps by name, then plain values
+const SavedMaps = ["uidZone", "uidKey", "drawnUid", "unknownLeftUid", "unknownLeftZone", "viewFromDeck", "deckMods", "ownState", "wideMods",
+  "buffedBy", "cardIds", "opponentSeen", "oppBackToHand", "oppBackToHandUid", "earlierUid", "stolenUid", "nonDeckUid", "uidOwner", "opponentCreated",
+  "myCreated", "myBanished", "oppBanished", "banishedUid", "goneUid", "firstCardId", "copyUid", "avatarUid", "changedSeen", "deckCounts"];
+const SavedValues = ["unknownEntered", "pendingAssemble", "assembledSeq", "headerSeq", "queueSeq", "reconciled", "fakeUnknownUid", "plays", "serverDeckCount",
+  "maxEventsDiff", "eventsDiffChanges", "opponentUid", "opponentName", "opponentHuman", "opponentAiId", "opponentColors", "firstPlayer", "turnStarts", "resumed", "oppDeckName"];
+
+function sameQueue(a: any, b: any): boolean {
+  if (a === b) return true;
+  const n = a?.Queue?.length ?? 0;
+  return n > 0 && n === b?.Queue?.length && JSON.stringify(a.Queue) === JSON.stringify(b.Queue);
 }
 
 function sortRows(rows: OverlayRow[]) { rows.sort((a, b) => (a.Cost - b.Cost) || ordinal(a.Name, b.Name)); }

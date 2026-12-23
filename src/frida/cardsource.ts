@@ -39,10 +39,24 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
 
   function inventory(): any { return services.method("get_Instance").invoke().field("Inventory").value; }
 
-  function attr(n: number): any {
-    const box = attrClass.alloc();
+  function enumValue(type: any, n: number): any {
+    const box = type.alloc();
     box.field("value__").value = n;
     return box.unbox();
+  }
+  const attr = (n: number) => enumValue(attrClass, n);
+
+  // The kind (Creature, Item, Support, Spell) is mostly not on the card but on its CardDefinition: HasSubtype looks at both
+  function subtypesOf(card: any): string[] {
+    const own = listOf(card.field("Subtypes").value).map(v => subtypeNames.get(num(v)) ?? "");
+    const kinds = ["Creature", "Item", "Support", "Avatar", "Spell", "Shout"].filter(kind => {
+      if (own.includes(kind)) return true;
+      try {
+        for (const [n, name] of subtypeNames) if (name === kind) return card.method("HasSubtype").invoke(enumValue(klass("SPTESL.CardSubtype"), n)) === true;
+      } catch (e) { if (failures++ < 5) log(`cards: HasSubtype failed: ${e}`); }
+      return false;
+    });
+    return [...kinds, ...own.filter(name => !kinds.includes(name))];
   }
 
   function listOf(list: any): any[] {
@@ -95,8 +109,7 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
       rec.infoName = str(card.field("Name").value);
       const type: string[] = [], races: string[] = [], colors: string[] = [];
       let creature = false;
-      for (const v of listOf(card.field("Subtypes").value)) {
-        const name = subtypeNames.get(num(v)) ?? "";
+      for (const name of subtypesOf(card)) {
         if (COLORS.includes(name)) colors.push(name);
         if (name === "Avatar") rec.infoAvatar = true;
         if (name === "Creature") creature = true;

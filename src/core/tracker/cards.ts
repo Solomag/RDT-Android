@@ -54,6 +54,14 @@ export class Cards {
     return { Name: c.infoName ?? "", Text: c.text ?? "", Avatar: !!c.infoAvatar, Cost: c.infoCost ?? 0, Colors: c.colors ?? "", Type: c.type ?? "" };
   }
 
+  // 0 creature, 1 action, 2 support, 3 item; tokens are not in the inventory, theirs comes from the game card
+  category(id: string): number {
+    const meta = this.meta(id);
+    if (meta) return meta.Category;
+    const kind = (this.rec(id)?.type ?? "").split(" - ")[0];
+    return kind.includes("Creature") ? 0 : kind.includes("Item") ? 3 : kind.includes("Support") ? 2 : 1;
+  }
+
   // The card's creature types by the game's internal (English) names
   races(id: string): string[] {
     const c = this.rec(id);

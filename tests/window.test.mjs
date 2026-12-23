@@ -84,10 +84,11 @@ const wideDb = Object.fromEntries([
   [1, "Praetorian Commander", 0, "Creature - Imperial", 5], [2, "Khamira", 0, "Creature - Khajiit", 4], [3, "Master Swordsmith", 0, "Creature - Redguard", 4],
   [4, "Shrewd Strategist", 0, "Creature - Imperial", 3], [5, "Rimmen Purveyor", 0, "Creature - Dark Elf", 3], [6, "Wolf", 0, "Creature - Wolf Animal", 2],
   [7, "Cat", 0, "Creature - Khajiit MonsterHunterTarget", 1], [8, "Sword", 3, "Item", 2], [9, "Bolt", 1, "Action", 1], [10, "Assembled Titan", 0, "Creature - Factotum", 4],
+  [11, "Nereid Sister", 0, "Creature - Nereid", 2], [12, "Dragon Mound", 2, "Support", 8], [13, "Drake", 0, "Creature - Dragon", 6],
 ].map(([id, infoName, category, type, cost]) => [id, { id: String(id), baseId: String(id), inInventory: true, label: `карта ${id}`, name: `карта ${id}`, infoName, type, category, cost,
   baseManaCost: cost, baseAttack: 2, baseMaxHealth: 2, baseFlags: [], text: "" }]));
-function wideMatch(deck) {
-  const lines = [], t = new Tracker({ cards: new Cards(wideDb), log: l => lines.push(l) }, 1000);
+function wideMatch(deck, db = wideDb) {
+  const lines = [], t = new Tracker({ cards: new Cards(db), log: l => lines.push(l) }, 1000);
   t.loadDeck(new Map(Object.entries(deck)), "x");
   const card = (uid, id, zone, prev, attrs = {}, owner = 1000) => ({ CardNetUid: uid, CardId: id, CreatorCardId: 0, PreviousGameZoneType: prev, IsPremium: false, Enchantments: [],
     CurrentPosition: { OwningPlayerUid: owner, GameZoneName: zone }, AffectedAttributeName: Object.keys(attrs).map(Number), AffectedAttributeValue: Object.values(attrs) });
@@ -110,6 +111,14 @@ test("deck-wide buffs: every matching face-down copy, never from the card text",
   m.send([30013, [m.card(70, 6, 4, 2, { 22: 2, 24: 3, 25: 3 })]]);
   assert.equal(m.mods()[6], "2x +1/+1");
   assert.ok(m.lines.some(l => l.startsWith("MODCHECK ok") && l.includes("deck-wide")), m.lines.join("\n"));
+});
+
+test("deck-wide buffs reach a token creature: its kind comes from the game card, not the inventory", () => {
+  const cards = { ...wideDb, 20: { ...wideDb[6], id: "20", baseId: "20", inInventory: false, category: undefined } };
+  const m = wideMatch({ 6: 1 }, cards);
+  m.send([30005, [{ ...m.card(61, 20, 3, 16), CreatorCardId: 5 }]], [30025, [m.card(50, 1, 1, 8)]], [10012, [], { ActorCardNetUid: 50, EffectTriggerType: 7 }], [20000]);
+  assert.deepEqual(m.mods(), { 6: "1x +1/+1", 20: "1x +1/+1" });
+  assert.equal(m.t.deckRows.find(r => r.Id === "20").Category, 0);
 });
 
 test("deck-wide buffs by the consumed creature", () => {
@@ -155,4 +164,145 @@ test("banished cards per side, face-down ones left out", () => {
     AffectedCardsArray: [banish(50, 1000, 100), banish(51, 1000, 200), banish(52, 1000, 100), banish(60, 2000, 200), banish(61, 2000, 0)] }] });
   assert.deepEqual(t.banishedCards("mine"), [["200", 1], ["100", 2]]);
   assert.deepEqual(t.banishedCards("opp"), [["200", 1]]);
+});
+
+// The server's deck counts in an item: { player: count }
+const decks = counts => ({ AffectedPlayersArray: Object.entries(counts).map(([uid, n]) => ({ PlayerUid: Number(uid), ValidDeckCount: true, DeckCardCount: n })) });
+const left = (m, id) => m.t.windowCards("deck").find(r => r[0] === id)?.[1] ?? 0;
+const check = m => { m.t.publish(); m.t.logCheck(); return m.lines.at(-1); };
+
+test("a deck card shown in the deck did not enter it", () => {
+  const m = wideMatch({ 6: 3, 7: 3 });
+  m.send([10005], [30013, [m.card(50, 7, 4, 2)], decks({ 1000: 5 })]);
+  m.send([30084, [m.card(60, 0, 3, 16)]], [30051, [m.card(60, 6, 3, 16)]], [30013, [m.card(70, 6, 4, 2)], decks({ 1000: 4 })]);   // Merchant's Camel
+  assert.equal(left(m, "6"), 2);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  m.send([30005, [{ ...m.card(61, 9, 3, 16), CreatorCardId: 5 }], decks({ 1000: 5 })]);   // a new card does
+  assert.equal(left(m, "9"), 1);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("cards taken from the other player's deck, told by whose count goes down", () => {
+  const m = wideMatch({ 6: 3, 7: 3 });
+  m.send([10005], [30013, [m.card(50, 7, 4, 2)], decks({ 1000: 5, 2000: 40 })]);
+  m.send([30013, [m.card(60, 6, 4, 2, {}, 2000)], decks({ 1000: 4 })]);   // Shadowmarking
+  assert.equal(left(m, "6"), 2);
+  m.send([30013, [m.card(61, 6, 4, 2)], decks({ 2000: 39 })]);            // we take one that our deck list has too
+  assert.equal(left(m, "6"), 2);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  m.send([30013, [m.card(62, 0, 4, 2, {}, 2000)], decks({ 1000: 3 })]);   // The Ultimate Heist: face down
+  assert.match(check(m), /1 unknown left/);
+  m.send([30013, [m.card(62, 7, 1, 8, {}, 2000)]]);                       // until the opponent plays it
+  assert.equal(left(m, "7"), 1);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+const state = (m, count, cards) => ({ FullGameState: { DuringMulligan: false, HistoryQueue: null,
+  PlayerStates: [{ Player: { PlayerUid: 1000, ValidDeckCount: true, DeckCardCount: count }, StaticGameZones: [{ Lanes: [{ Cards: cards }] }] }, { Player: { PlayerUid: 2000 } }] } });
+function playedMatch(m) {
+  m.send([10005], [30013, [m.card(50, 6, 4, 2)], decks({ 1000: 8 })], [30013, [m.card(51, 7, 4, 2)], decks({ 1000: 7 })]);
+  m.send([30025, [m.card(52, 1, 1, 8)]], [10012, [], { ActorCardNetUid: 52, EffectTriggerType: 7 }], [20000]);
+  m.send([30005, [{ ...m.card(53, 8, 4, 16), CreatorCardId: 5 }]], [30030, [m.card(54, 9, 7, 8)]]);
+  m.send([10007, [], { ActingPlayerInstanceId: 2000, ActorCardNetUid: 80 }], [30013, [m.card(80, 6, 1, 8, {}, 2000)]]);
+  m.send([10007, [], { ActingPlayerInstanceId: 2000, ActorCardNetUid: 81 }], [30013, [m.card(81, 6, 1, 8, {}, 2000)]]);
+}
+const table = m => [m.card(50, 6, 4, 2), m.card(51, 7, 4, 2), m.card(52, 1, 1, 8)];
+const opp = m => { m.t.refreshOpponent(); return m.t.windowCards("opp").map(r => [r[0], r[1]]); };
+
+test("the saved match is used when other messages come before the state", () => {
+  const deck = { 6: 3, 7: 3, 8: 3 }, a = wideMatch(deck);
+  playedMatch(a);
+  const text = a.t.snapshot(), b = wideMatch(deck);
+  b.t.offerSnapshot(text);
+  b.send([10001], [30029], [20000]);
+  assert.equal(b.t.snapshot(), text);   // not lost before the state comes
+  b.send([11, [], state(b, 7, table(b))]);
+  assert.deepEqual(b.t.windowCards("deck"), a.t.windowCards("deck"));
+  assert.deepEqual(opp(b), [["6", 2]]);
+});
+
+test("a card that died while no messages came is not one more card out of the deck", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  const [wolf, ...rest] = table(m);
+  m.send([11, [], state(m, 6, [{ ...wolf, CardNetUid: 90, CurrentPosition: { OwningPlayerUid: 1000, GameZoneName: 6 } }, ...rest, m.card(55, 7, 4, 2)])]);
+  assert.equal(left(m, "6"), 2);
+  assert.equal(left(m, "7"), 1);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("a shared keyword is no change on a card that has it", () => {
+  const m = wideMatch({ 11: 3 }, { ...wideDb, 11: { ...wideDb[11], baseFlags: ["Guard"] } });
+  m.send([30013, [m.card(50, 11, 1, 8)]], [30013, [m.card(50, 11, 3, 1)]]);
+  m.send([30013, [m.card(51, 11, 1, 8, { 29: 1 })]], [30079, [m.card(51, 11, 1, 8, { 29: 1, 47: 1 })]]);
+  assert.ok(m.t.windowCards("deck").every(r => !/Guard/.test(r[3] ?? "")), JSON.stringify(m.t.windowCards("deck")));
+});
+
+test("a card taken face down and played as another one still counts as gone from our deck", () => {
+  const m = wideMatch({ 6: 3, 7: 3 });
+  m.send([10005], [30013, [m.card(50, 7, 4, 2)], decks({ 1000: 5, 2000: 40 })]);
+  m.send([30013, [m.card(62, 0, 4, 2, {}, 2000)], decks({ 1000: 4 })]);
+  m.send([30013, [m.card(62, 9, 1, 8, {}, 2000)]]);
+  m.send([30013, [m.card(62, 9, 6, 1, {}, 2000)]]);
+  assert.match(check(m), /deck diff 0/);
+});
+
+test("our draw in an item with both decks, our count not known before", () => {
+  const m = wideMatch({ 6: 3, 7: 3 });
+  m.send([10005], [30013, [m.card(70, 0, 4, 2, {}, 2000)], decks({ 2000: 40 })]);
+  m.send([30013, [m.card(50, 7, 4, 2)], decks({ 1000: 5, 2000: 39 })]);
+  assert.equal(left(m, "7"), 2);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("a full state in the middle of the match keeps what was tracked", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  m.send([30013, [m.card(82, 0, 4, 2, {}, 2000)], decks({ 2000: 40 })]);
+  m.send([11, [], state(m, 6, [...table(m), m.card(55, 7, 4, 2)])]);   // one more card drawn while no messages came
+  assert.deepEqual(m.mods(), { 6: "2x +1/+1", 7: "1x +1/+1" });
+  assert.deepEqual(m.t.banishedCards("mine"), [["9", 1]]);
+  assert.deepEqual(opp(m), [["6", 2]]);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("the tracking survives a new stream of the same match only", () => {
+  const deck = { 6: 3, 7: 3, 8: 3 }, a = wideMatch(deck);
+  playedMatch(a);
+  const text = a.t.snapshot(), b = wideMatch(deck);
+  b.t.offerSnapshot(text);
+  b.send([11, [], state(b, 7, table(b))]);
+  b.send([11, [], state(b, 7, table(b))]);
+  assert.deepEqual(b.t.windowCards("deck"), a.t.windowCards("deck"));
+  assert.deepEqual(b.t.banishedCards("mine"), [["9", 1]]);
+  assert.deepEqual(opp(b), [["6", 2]]);
+  assert.equal(b.t.snapshot().length > 0, true);
+  for (const [other, cards] of [[deck, m => [m.card(50, 7, 4, 2), m.card(51, 8, 4, 2), m.card(52, 6, 1, 8)]], [{ 6: 3, 7: 3, 9: 3 }, table]]) {   // another match; another deck
+    const c = wideMatch(other);
+    c.t.offerSnapshot(text);
+    c.send([11, [], state(c, 7, cards(c))]);
+    assert.deepEqual(c.mods(), {});
+    assert.deepEqual(opp(c), []);
+  }
+  const broken = wideMatch(deck);
+  broken.t.offerSnapshot(text.slice(0, 200));
+  broken.send([11, [], state(broken, 7, table(broken))]);
+  assert.equal(left(broken, "8"), 3);
+});
+
+test("keywords shared by Nereid Sisters, the deck turned into random cards", () => {
+  const m = wideMatch({ 11: 3, 6: 2 });
+  m.send([30013, [m.card(50, 11, 1, 8)]], [30079, [m.card(50, 11, 1, 8, { 29: 1 })]]);
+  const n = left(m, "11");
+  assert.deepEqual(m.mods(), { 11: `${n}x Guard` });
+  m.send([30079, [m.card(50, 11, 1, 8, { 29: 1, 47: 1 })]]);
+  assert.deepEqual(m.mods(), { 11: `${n}x Guard, Ward` });
+  m.send([30013, [m.card(55, 11, 4, 2, { 29: 1, 47: 1 })]]);
+  assert.ok(!m.lines.some(l => /MISMATCH/.test(l)));
+  m.send([30013, [m.card(51, 6, 4, 2)], decks({ 1000: n })]);
+  m.send([30013, [m.card(52, 12, 5, 8)]], [10012, [], { ActorCardNetUid: 52, EffectTriggerType: 7 }], [20000]);
+  assert.deepEqual(m.t.windowCards("deck"), []);
+  m.send([30013, [m.card(53, 13, 4, 2)], decks({ 1000: n - 1 })]);
+  m.send([30013, [m.card(54, 6, 4, 2)], decks({ 1000: n - 2 })]);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
 });

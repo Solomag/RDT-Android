@@ -9,7 +9,7 @@ import type { QueueEvent } from "./recorder";
 import type { TeslPort } from "./port";
 import type { CardSource } from "../core/tracker/cards";
 
-const TypeFullGameState = 11;
+const TypeFullGameState = 11, SaveEvery = 1500;
 
 export interface Live { onQueue: (e: QueueEvent) => void; current: () => Tracker | null; onDeckLoaded?: () => void; onUpdate?: () => void }
 
@@ -28,9 +28,29 @@ export function startLive(p: TeslPort, logDir: string, source?: CardSource, make
     try { log.write(`${stamp()} ${line}\n`); log.flush(); } catch (_) { /* logging must never stop tracking */ }
   };
 
+  // The tracking so far, written after every change (at most once in SaveEvery ms): a new connection or a restarted game
+  // makes a new stream, and the server does not send again what was played, created or changed in the deck.
+  const savedFile = p.dataDir ? `${p.dataDir}/match.json` : "";
+  let saved = "", saveTimer: any = null, onDisk = "";
+  try { if (savedFile) saved = onDisk = String((File as any).readAllText(savedFile)); } catch (_) { /* none yet */ }
+
+  function save() {
+    if (saveTimer !== null) { clearTimeout(saveTimer); saveTimer = null; }
+    try {
+      if (!tracker?.deckRows) return;
+      saved = tracker.snapshot();
+      if (!savedFile || saved === onDisk) return;
+      const f = new File(savedFile, "wb");
+      f.write(saved); f.flush(); f.close();
+      onDisk = saved;
+    } catch (e) { p.log(`tracking: match not saved (${e})`); onDisk = saved; }
+  }
+  function saveSoon() { if (saveTimer === null) saveTimer = setTimeout(() => { saveTimer = null; save(); }, SaveEvery); }
+
   let stream = "", tracker: Tracker | null = null, pending: { queue: any; handle: string }[] = [], pastHandle = "";
 
   function newMatch(e: QueueEvent) {
+    if (saveTimer !== null) save();
     stream = e.translator;
     tracker = new Tracker({ cards, log: write, bots: bots?.(), settings: { countLeftOnly: p.settings?.get("rdt.countLeftOnly") === true } }, e.local);
     pending = [];
@@ -44,6 +64,7 @@ export function startLive(p: TeslPort, logDir: string, source?: CardSource, make
     let total = 0;
     for (const n of deck.cards.values()) total += n;
     tracker!.loadDeck(deck.cards, deck.name);
+    tracker!.offerSnapshot(saved);
     try { live.onDeckLoaded?.(); } catch (_) { /* the window must never stop tracking */ }
     write(`Overlay: deck '${deck.name}' (by id ${deck.id}) ${total} cards, ${deck.cards.size} distinct`);
     if (pending.length > 0) write(`Events: replaying ${pending.length} queued message(s)`);
@@ -75,6 +96,7 @@ export function startLive(p: TeslPort, logDir: string, source?: CardSource, make
     t.publish();
     t.refreshOpponent();
     t.logWindowSnapshot(false);
+    saveSoon();
     try { live.onUpdate?.(); } catch (_) { /* the window must never stop tracking */ }
   };
   const live: Live = { onQueue, current: () => (tracker && tracker.deckRows ? tracker : null) };

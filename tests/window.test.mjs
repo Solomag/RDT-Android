@@ -307,6 +307,51 @@ test("a card drawn while no messages came is counted though a created copy was d
   assert.equal(left(m, "6"), before - 1);
 });
 
+const made = (m, uid, id = 6) => ({ ...m.card(uid, id, 4, 2), CreatorCardId: 5 });   // a created card drawn from the deck
+const row = (m, id) => { const r = m.t.deckRows.find(r => r.Id === id); return r ? [r.RawRemaining, r.Copies] : undefined; };
+
+test("a copy made and drawn while no messages came is told from the one in the deck after the drawn deck cards are counted", () => {
+  for (const order of [0, 1]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([30005, [{ ...m.card(70, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })]);
+    const drawn = [made(m, 90), m.card(91, 7, 4, 2)];
+    m.send([11, [], state(m, 7, [...table(m), ...(order ? drawn.reverse() : drawn)])]);
+    assert.deepEqual(row(m, "6"), [3, 1]);
+    assert.equal(left(m, "7"), 1);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
+test("a drawn copy put back into the deck is a copy again", () => {
+  for (const faceDown of [false, true]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([30005, [{ ...m.card(70, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })]);
+    m.send([30013, [made(m, 71)], decks({ 1000: 7 })]);   // a new uid
+    assert.deepEqual(row(m, "6"), [2, 0]);
+    m.send([30013, [{ ...m.card(71, faceDown ? 0 : 6, 3, 4), CreatorCardId: faceDown ? 0 : 5 }], decks({ 1000: 8 })]);
+    assert.deepEqual(row(m, "6"), [3, 1]);
+    m.send([11, [], state(m, 7, [...table(m), made(m, 90)])]);
+    assert.deepEqual(row(m, "6"), [2, 0]);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
+test("a created card drawn while no messages came is the unknown one that entered before", () => {
+  for (const [id, before, after] of [["6", 2, 2], ["9", undefined, 0], ["10", 0, 0]]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 2, 10: 1 });
+    playedMatch(m);
+    m.send([30013, [m.card(56, 10, 4, 2)], decks({ 1000: 6 })]);
+    m.send([30084, [m.card(60, 0, 3, 16)], decks({ 1000: 7 })]);
+    assert.equal(row(m, id)?.[0], before);
+    m.send([11, [], state(m, 6, [...table(m), m.card(56, 10, 4, 2), made(m, 90, Number(id))])]);
+    assert.deepEqual(row(m, id), [after, 0], id);
+    assert.equal(m.t.unknownEntered, 0);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
 test("a card made while no messages came is not taken off the deck", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

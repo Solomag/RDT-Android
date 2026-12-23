@@ -516,8 +516,8 @@ export class Tracker {
     const known = lastZone !== undefined;
     const wasInDeck = known
       ? lastZone === ZoneDeck || (lastZone === ZoneView && this.viewFromDeck.has(uid))
-      : this.incrementalState ? zone === ZoneDeck || key !== undefined && this.inOurDeck(cardId) > 0 &&
-        (creator === 0 ? this.leftDeckInGap(card, key) : !fromTheirs && this.copyLeftInGap(card, uid, key))
+      : this.incrementalState ? zone === ZoneDeck || key !== undefined &&
+        (creator === 0 ? this.inOurDeck(cardId) > 0 && this.leftDeckInGap(card, key) : !fromTheirs && this.copyLeftInGap(card, key))
       : !fromTheirs && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
         (type === TypeFullGameState && creator === 0) ||
         // a card of the deck shown or changed there for the first time; a new one is created (30005) or moved in
@@ -546,7 +546,8 @@ export class Tracker {
     if (wasInDeck && !inDeck) this.ownLeftInQueue++;
     else if (!wasInDeck && inDeck) this.ownEnteredInQueue++;
     const fullRow = key !== undefined ? this.rowById!.get(key) : undefined;
-    if (wasInDeck && !inDeck && type === TypeFullGameState && key !== undefined && fullRow && fullRow.Drawn >= fullRow.Total) {
+    if (wasInDeck && !inDeck && type === TypeFullGameState && key !== undefined && fullRow && fullRow.Drawn >= fullRow.Total &&
+        !(this.incrementalState && this.unknownEntered > 0)) {   // then it is the one that entered unknown
       this.nonDeckUid.set(uid, true);
       inc(this.myCreated, key);
       this.log(`Events: own ${this.label(key)} uid=${uid} counted as a copy (more outside the deck than in the deck list)`);
@@ -893,11 +894,13 @@ export class Tracker {
       row.Total++;
       if (this.unknownEntered > 0) this.unknownEntered--;
     }
-    if (row.Drawn >= row.Total && this.unknownEntered > 0) { row.Total++; this.unknownEntered--; }   // an unknown card that had entered
+    // an unknown card that had entered: more of them than the deck had, or a created one though no copy is known there
+    if (this.unknownEntered > 0 && (row.Drawn >= row.Total || copy && row.Copies <= 0)) { row.Total++; this.unknownEntered--; }
     row.Drawn++;
     this.versionLeft(row, 1);
     if (row.Sure > 0) row.Sure--;
-    if ((copy || this.copyUid.has(uid)) && row.Copies > 0) row.Copies--;
+    if (copy) this.copyUid.set(uid, true);   // still a copy if it goes back into the deck, maybe face down
+    if (this.copyUid.has(uid) && row.Copies > 0) row.Copies--;
     if (row.Copies > row.RawRemaining) row.Copies = row.RawRemaining;
     this.drawnUid.set(uid, key);
     this.log(`Events: - ${this.label(key)} uid=${uid} (${how}) now ${row.RawRemaining}/${row.Total}`);
@@ -989,12 +992,11 @@ export class Tracker {
     return -1;
   }
 
-  // A created card out of the deck after the gap: one of the copies we saw shuffled in. One made and drawn in the gap was never counted.
-  private copyLeftInGap(card: any, uid: number, key: string): boolean {
-    if ((card.PreviousGameZoneType & ZoneTypeDeck) === 0 || (this.rowById!.get(key)?.Copies ?? 0) <= 0) return false;
-    if (this.stateCount >= 0 && this.trackedInDeck() <= this.stateCount) return false;   // the server misses none: made and drawn in the gap
-    this.copyUid.set(uid, true);   // markLeft takes it off the copies
-    return true;
+  // A created card out of the deck after the gap: one of the copies we saw shuffled in, or one that entered unknown. One made
+  // and drawn in the gap was never counted: the server has no fewer cards then.
+  private copyLeftInGap(card: any, key: string): boolean {
+    if ((card.PreviousGameZoneType & ZoneTypeDeck) === 0 || (this.rowById!.get(key)?.Copies ?? 0) <= 0 && this.unknownEntered <= 0) return false;
+    return this.stateCount < 0 || this.trackedInDeck() > this.stateCount;
   }
 
   // A card that died in the gap has a new uid: it is the one drawn before, unless the state shows more of them (banished and
@@ -1030,8 +1032,9 @@ export class Tracker {
   private continueFromState(state: any, local: number) {
     this.pastHistoryQueue = state.HistoryQueue;
     this.fullStateInQueue = true;
-    const drawnLast = (card: any) => (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
-    const cards = this.stateCards(state).sort((a, b) => drawnLast(a) - drawnLast(b));
+    // drawn last first; created ones at the end: the server's number tells of them only when the cards of the deck list are off it
+    const order = (card: any) => card.CreatorCardId !== 0 ? 2 : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
+    const cards = this.stateCards(state).sort((a, b) => order(a) - order(b));
     this.stateOut.clear();
     this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone - (this.cameBack.get(r.Id) ?? 0)]));
     this.stateCount = this.stateDeckCount(state, local);

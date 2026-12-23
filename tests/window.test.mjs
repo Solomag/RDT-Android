@@ -231,6 +231,37 @@ test("a card that died while no messages came is not one more card out of the de
   assert.match(check(m), /CHECK: OK .*deck diff 0/);
 });
 
+// a card of the state with a uid not seen before; previous: the kind of zone it came from (2 the deck, 8 the board, 16 none)
+const fresh = (m, uid, id, previous, zone = 1) => ({ ...m.card(uid, id, zone, 0), PreviousGameZoneType: previous });
+
+test("a card drawn while no messages came is counted though another copy was banished before", () => {
+  for (const banishedShown of [false, true]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    const [wolf, ...rest] = table(m);
+    const banished = { ...m.card(50, 6, 7, 2) };
+    m.send([30030, [banished]]);
+    m.send([11, [], state(m, 6, [...(banishedShown ? [banished] : []), ...rest, fresh(m, 91, 6, 2)])]);
+    assert.equal(left(m, "6"), 1);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
+test("a card made while no messages came is not taken off the deck", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  m.send([11, [], state(m, 7, [...table(m), fresh(m, 91, 6, 16)])]);   // no creator, no zone it came from
+  assert.equal(left(m, "6"), 2);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("a card drawn while another one entered the deck is still counted", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  m.send([11, [], state(m, 7, [...table(m), fresh(m, 91, 6, 8)])]);   // drawn and played
+  assert.equal(left(m, "6"), 1);
+});
+
 test("a shared keyword is no change on a card that has it", () => {
   const m = wideMatch({ 11: 3 }, { ...wideDb, 11: { ...wideDb[11], baseFlags: ["Guard"] } });
   m.send([30013, [m.card(50, 11, 1, 8)]], [30013, [m.card(50, 11, 3, 1)]]);

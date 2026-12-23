@@ -113,6 +113,8 @@ export class Tracker {
   private deckCounts = new Map<number, number>();                // player -> cards in their deck, by the server
   private itemDecks = new Set<number>();                          // the players whose deck the current item takes cards from
   private stateOut = new Map<string, number>();                  // row -> own cards of the deck list a full state shows outside the deck
+  private goneBefore = new Map<string, number>();                // row -> its banished and stolen cards before that state
+  private stateCount = -1;                                        // the deck count of that state, -1: not told
   private deckRefreshedBy = new Set<string>();                    // what changed face-down cards of the own deck, not in the table
   private saved = "";                                             // a snapshot of an earlier stream, maybe of this match
   private ownState = new Map<number, [number, string]>();        // own card uid -> [queue it came in, its attribute label]
@@ -513,7 +515,7 @@ export class Tracker {
     const known = lastZone !== undefined;
     const wasInDeck = known
       ? lastZone === ZoneDeck || (lastZone === ZoneView && this.viewFromDeck.has(uid))
-      : this.incrementalState ? zone === ZoneDeck || creator === 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.moreOutThanTracked(key)
+      : this.incrementalState ? zone === ZoneDeck || creator === 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.leftDeckInGap(card, key)
       : !fromTheirs && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
         (type === TypeFullGameState && creator === 0) ||
         // a card of the deck shown or changed there for the first time; a new one is created (30005) or moved in
@@ -981,9 +983,12 @@ export class Tracker {
     return -1;
   }
 
-  // A card that died in the gap has a new uid: it is the one drawn before, unless the state shows more of them
-  private moreOutThanTracked(key: string): boolean {
-    return (this.stateOut.get(key) ?? 0) > (this.rowById!.get(key)?.Drawn ?? 0);
+  // A card that died in the gap has a new uid: it is the one drawn before, unless the state shows more of them (banished and
+  // stolen ones are not in it). A card made in the gap has its creator in the state (all of them in the recordings); one with
+  // neither a creator nor a zone it came from is ours only while the server has fewer cards in the deck than the tracking.
+  private leftDeckInGap(card: any, key: string): boolean {
+    if ((this.stateOut.get(key) ?? 0) <= (this.rowById!.get(key)?.Drawn ?? 0) - (this.goneBefore.get(key) ?? 0)) return false;
+    return (card.PreviousGameZoneType & ~ZoneTypeNone) !== 0 || this.stateCount < 0 || this.trackedInDeck() > this.stateCount;
   }
 
   // Cards the tracking has in the deck, whatever they are
@@ -1012,10 +1017,12 @@ export class Tracker {
     const drawnLast = (card: any) => (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
     const cards = this.stateCards(state).sort((a, b) => drawnLast(a) - drawnLast(b));
     this.stateOut.clear();
+    this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone]));
+    this.stateCount = this.stateDeckCount(state, local);
     for (const card of cards) {
       const position = card.CurrentPosition;
       if (!position || !card.CardId || position.OwningPlayerUid !== local || position.GameZoneName === ZoneDeck) continue;
-      if (card.CreatorCardId === 0 && !this.nonDeckUid.has(card.CardNetUid)) inc(this.stateOut, this.keyOf(card.CardId));
+      if (card.CreatorCardId === 0 && !this.nonDeckUid.has(card.CardNetUid) && !this.goneUid.has(card.CardNetUid)) inc(this.stateOut, this.keyOf(card.CardId));
     }
     this.incrementalState = true;
     try { for (const card of cards) this.onHistoryCard(card, TypeFullGameState, "FullGameState", local); }

@@ -116,6 +116,8 @@ export class Tracker {
   private pendingAssemble = 0; private assembledSeq = -1;         // Assemble picks not seen on a Factotum yet; the header of the last one seen
   private oppBackToHand = new Map<string, number>();
   private oppBackToHandUid = new Map<number, boolean>();
+  private earlierUid = new Map<number, number>();                 // a card's uid in the discard pile -> its uid before
+  private oppDiscarded: [number, number][] = [];                  // [uid, owner] put into the discard pile in this message, not linked yet
   private graveyardIssue = "";
   gameEnded = false;
 
@@ -232,7 +234,7 @@ export class Tracker {
   private resetCardEvents() {
     for (const m of [this.uidZone, this.uidKey, this.drawnUid, this.unknownLeftUid, this.unknownLeftZone, this.viewFromDeck, this.deckMods,
       this.ownState, this.wideMods, this.buffedBy, this.cardIds, this.opponentSeen, this.oppBackToHand,
-      this.oppBackToHandUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
+      this.oppBackToHandUid, this.earlierUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
       this.banishedUid, this.goneUid, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
     this.unknownEntered = 0;
     this.pendingAssemble = 0; this.assembledSeq = -1;
@@ -308,6 +310,7 @@ export class Tracker {
   }
 
   private processQueueItems(queue: any, local: number) {
+    this.oppDiscarded = [];
     for (const item of queue?.Queue ?? []) {
       if (!item) continue;
       const type = item.Type;
@@ -358,6 +361,7 @@ export class Tracker {
     const zone: number = position.GameZoneName;
     const cardId: number = card.CardId;
     if (cardId !== 0) this.cardIds.set(uid, cardId);
+    if (owner !== local) this.linkDiscardedCopy(uid, owner, zone, type);
     if (this.queueTrace.length < 40)
       this.queueTrace.push(`${typeName} uid=${uid} owner=${owner === local ? "me" : owner} zone=${zone} prev=${card.PreviousGameZoneType} card=${cardId !== 0 ? this.label(this.keyOf(cardId)) : "?"} creator=${card.CreatorCardId}`);
 
@@ -417,7 +421,7 @@ export class Tracker {
     if (owner !== local) {
       const previousZoneType: number = card.PreviousGameZoneType;
       if (zone === ZoneHand && cardId !== 0 && type !== TypeFullGameState && !this.replayingPast && previousZoneType !== 0 &&
-          (previousZoneType & ZoneTypeDeck) === 0 && !this.oppBackToHandUid.has(uid)) {
+          (previousZoneType & ZoneTypeDeck) === 0 && !this.oppBackToHandUid.has(uid) && !this.earlierUid.has(uid)) {   // a linked copy counts once anyway
         this.oppBackToHandUid.set(uid, true);
         const back = this.keyOf(cardId);
         inc(this.oppBackToHand, back);
@@ -895,6 +899,29 @@ export class Tracker {
     this.refreshOpponent();
   }
 
+  // A card gets a new uid when it goes to the discard pile: in one message the new uid comes first (30077), then the old
+  // one moves to the deathrattle zone. Replayed from there it is the same copy, not another one (PC 908e83e).
+  private linkDiscardedCopy(uid: number, owner: number, zone: number, type: number) {
+    const cardId = this.cardIds.get(uid);
+    if (cardId === undefined) return;
+    if (type === TypeAddToDiscard) {
+      if (!this.earlierUid.has(uid)) this.oppDiscarded.push([uid, owner]);
+      return;
+    }
+    if (zone !== ZoneDeathrattle) return;
+    const i = this.oppDiscarded.findIndex(([fresh, by]) => fresh !== uid && by === owner && this.cardIds.get(fresh) === cardId);
+    if (i < 0) return;
+    const [[fresh]] = this.oppDiscarded.splice(i, 1);
+    if (this.firstUid(uid) === fresh) return;   // no loop
+    this.earlierUid.set(fresh, uid);
+    if (this.nonDeckUid.has(uid)) this.nonDeckUid.set(fresh, true);   // a created card stays one in the discard pile
+  }
+
+  private firstUid(uid: number): number {
+    for (let earlier = this.earlierUid.get(uid); earlier !== undefined; earlier = this.earlierUid.get(uid)) uid = earlier;
+    return uid;
+  }
+
   private opponentSeenCounts(): Map<string, number> {
     const counts = new Map<string, number>();
     for (const key of this.opponentSeen.keys()) counts.set(key, 1);
@@ -903,8 +930,9 @@ export class Tracker {
     for (const [player, uid] of this.plays) {
       const cardId = this.cardIds.get(uid);
       if (player !== this.opponentUid || this.nonDeckUid.has(uid) || cardId === undefined) continue;
-      if (counted.has(uid)) continue;
-      counted.add(uid);
+      const first = this.firstUid(uid);
+      if (counted.has(first)) continue;
+      counted.add(first);
       inc(played, this.keyOf(cardId));
     }
     for (const [key, n] of played) {

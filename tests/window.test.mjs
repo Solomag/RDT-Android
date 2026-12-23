@@ -134,6 +134,18 @@ test("the cost table is what the generator makes of the card export", { skip: !e
   assert.deepEqual(table, made);
 });
 
+test("an opponent card replayed from the discard pile is the same copy", () => {
+  const m = wideMatch({ 9: 1 }), opp = (uid, zone, prev) => m.card(uid, 6, zone, prev, {}, 2000), play = uid => [10007, [], { ActingPlayerInstanceId: 2000, ActorCardNetUid: uid }];
+  const count = () => { m.t.refreshOpponent(); return m.t.windowCards("opp").find(r => r[0] === "6")?.[1]; };
+  m.send([10000, [], { MatchIntroPlayers: [{ PlayerInstanceId: 2000 }] }]);
+  m.send(play(60), [30013, [opp(60, 1, 8)]]);
+  m.send([30077, [opp(61, 6, 1)]], [30013, [opp(60, 17, 1)]]);   // it dies: a new uid in the discard pile, then the old one leaves
+  m.send(play(61), [30013, [opp(61, 1, 4)]]);
+  assert.equal(count(), 1);
+  m.send(play(62), [30013, [opp(62, 1, 8)]]);
+  assert.equal(count(), 2);
+});
+
 test("banished cards per side, face-down ones left out", () => {
   const t = new Tracker({ cards: new Cards(db) }, 1000);
   t.loadDeck(new Map([["100", 3], ["200", 2]]), "x");

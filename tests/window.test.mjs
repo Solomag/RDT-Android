@@ -247,6 +247,20 @@ test("a card drawn while no messages came is counted though another copy was ban
   }
 });
 
+test("a banished card that came back and died while no messages came is not one more card out of the deck", () => {
+  const deck = { 6: 3, 7: 3, 8: 3 };
+  for (const restarted of [false, true]) {
+    let m = wideMatch(deck);
+    playedMatch(m);
+    const [, ...rest] = table(m);
+    m.send([30030, [{ ...m.card(50, 6, 7, 2) }]], [30013, [fresh(m, 70, 6, 16)]]);
+    if (restarted) { const text = m.t.snapshot(); m = wideMatch(deck); m.t.offerSnapshot(text); }
+    m.send([11, [], state(m, 7, [...rest, fresh(m, 90, 6, 1, 6)])]);
+    assert.equal(left(m, "6"), 2);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
 test("a card made while no messages came is not taken off the deck", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

@@ -114,6 +114,7 @@ export class Tracker {
   private itemDecks = new Set<number>();                          // the players whose deck the current item takes cards from
   private stateOut = new Map<string, number>();                  // row -> own cards of the deck list a full state shows outside the deck
   private goneBefore = new Map<string, number>();                // row -> its banished and stolen cards before that state
+  private cameBack = new Map<string, number>();                  // row -> of its banished cards, back in play under a new uid
   private stateCount = -1;                                        // the deck count of that state, -1: not told
   private deckRefreshedBy = new Set<string>();                    // what changed face-down cards of the own deck, not in the table
   private saved = "";                                             // a snapshot of an earlier stream, maybe of this match
@@ -242,7 +243,7 @@ export class Tracker {
     for (const m of [this.uidZone, this.uidKey, this.drawnUid, this.unknownLeftUid, this.unknownLeftZone, this.viewFromDeck, this.deckMods,
       this.ownState, this.wideMods, this.buffedBy, this.cardIds, this.opponentSeen, this.oppBackToHand,
       this.oppBackToHandUid, this.earlierUid, this.stolenUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
-      this.banishedUid, this.goneUid, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
+      this.banishedUid, this.goneUid, this.cameBack, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
     this.deckRefreshedBy.clear();
     this.unknownEntered = 0;
     this.pendingAssemble = 0; this.assembledSeq = -1;
@@ -532,6 +533,10 @@ export class Tracker {
     if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, typeName, !wasInDeck);
 
     if (zone === ZoneRemoveFromGame && creator === 0 && !this.nonDeckUid.has(uid) && key !== undefined) this.markGone(uid, key, "banished");
+
+    // a banished card returned to play: a new uid, no creator, no zone it came from (Merchant's Camel, Giant Snake)
+    if (!known && !wasInDeck && !inDeck && type === 30013 && creator === 0 && key !== undefined && !this.nonDeckUid.has(uid) &&
+        card.PreviousGameZoneType === ZoneTypeNone && (this.rowById!.get(key)?.Gone ?? 0) > (this.cameBack.get(key) ?? 0)) inc(this.cameBack, key);
 
     if (wasInDeck && !inDeck && key !== undefined && (zone === ZoneDeathrattle || type === TypeAddToDiscard) && this.secondDeathFromDeck(key, zone === ZoneDeathrattle)) {
       this.log(`Events: ${this.label(key)} uid=${uid} (${typeName}) is the same card destroyed in the deck, not counted again`);
@@ -1017,7 +1022,7 @@ export class Tracker {
     const drawnLast = (card: any) => (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
     const cards = this.stateCards(state).sort((a, b) => drawnLast(a) - drawnLast(b));
     this.stateOut.clear();
-    this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone]));
+    this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone - (this.cameBack.get(r.Id) ?? 0)]));
     this.stateCount = this.stateDeckCount(state, local);
     for (const card of cards) {
       const position = card.CurrentPosition;
@@ -1072,7 +1077,7 @@ export class Tracker {
       const self = this as any;
       const opponentUid = this.opponentUid;
       this.resetCardEvents();
-      for (const name of SavedMaps) for (const [k, v] of s.maps[name]) self[name].set(k, v);
+      for (const name of SavedMaps) for (const [k, v] of s.maps[name] ?? []) self[name].set(k, v);   // a map a newer version added is not there
       for (const name of SavedValues) self[name] = s.values[name];
       if (this.opponentUid === 0) this.opponentUid = opponentUid;
       for (const name of s.refreshed) this.deckRefreshedBy.add(name);
@@ -1377,7 +1382,7 @@ export class Tracker {
 }
 
 // The tracker's fields a snapshot keeps: maps by name, then plain values
-const SavedMaps = ["uidZone", "uidKey", "drawnUid", "unknownLeftUid", "unknownLeftZone", "viewFromDeck", "deckMods", "ownState", "wideMods",
+const SavedMaps = ["cameBack", "uidZone", "uidKey", "drawnUid", "unknownLeftUid", "unknownLeftZone", "viewFromDeck", "deckMods", "ownState", "wideMods",
   "buffedBy", "cardIds", "opponentSeen", "oppBackToHand", "oppBackToHandUid", "earlierUid", "stolenUid", "nonDeckUid", "uidOwner", "opponentCreated",
   "myCreated", "myBanished", "oppBanished", "banishedUid", "goneUid", "firstCardId", "copyUid", "avatarUid", "changedSeen", "deckCounts"];
 const SavedValues = ["unknownEntered", "pendingAssemble", "assembledSeq", "headerSeq", "queueSeq", "reconciled", "fakeUnknownUid", "plays", "serverDeckCount",

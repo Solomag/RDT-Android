@@ -1,8 +1,8 @@
 {
-  "revision": 9,
+  "revision": 10,
   "minCore": 296,
-  "bytes": 128296,
-  "sha256": "e0dc9ae5323f942e046e35a629fed39bd0f6016eb6b44918e7f2cb9d09e812f9",
-  "sig": "aa46f3a0353e4eb73b6f0975fc2cd96bd49f3d2c5d97405b949fe92326ff9f04727e17fa7189593d4129129a6852dd7606d136688ed8c47a02787a682540340c",
-  "url": "https://raw.githubusercontent.com/Solomag/RDT-Android/main/release/payloads/e0dc9ae5323f942e046e35a629fed39bd0f6016eb6b44918e7f2cb9d09e812f9.js"
+  "bytes": 153942,
+  "sha256": "27a76e4172d638f76c6bfe7b7c90b37bfbaa765bd7462f068e71cba6ac13449c",
+  "sig": "76f7c94ffbf668c926fd67d035f547e746c9d7dad7351e5a022d1b22a4eb6cd96c320d73979d83a8a557fda141daad22e0ae21bd28b76b22b2a75ceaa2fb2b02",
+  "url": "https://raw.githubusercontent.com/Solomag/RDT-Android/main/release/payloads/27a76e4172d638f76c6bfe7b7c90b37bfbaa765bd7462f068e71cba6ac13449c.js"
 }

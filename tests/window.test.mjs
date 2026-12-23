@@ -1,7 +1,8 @@
 // The deck window's content: modified copies carved out as their own rows (PC DeckEntries), and their attributes.
+import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { Tracker, Cards } from "../build/core.mjs";
 
 const costCards = JSON.parse(readFileSync(new URL("../src/core/tracker/costcards.json", import.meta.url), "utf8"));
@@ -63,19 +64,74 @@ test("own cost is not a modification, another card's cost change is (any languag
 });
 
 test("a card shuffling itself into the deck gets its new cost in any language", () => {
-  const id = -1158751833;   // Shadowmere: +3/+3 and 3 more cost each time; it enters the deck without attributes
+  const id = -1158751833;   // Shadowmere: +3/+3 and 3 more cost each time; in the recordings it gets its new state in the discard pile, then enters the deck without attributes
   const cards = { [id]: { id: String(id), baseId: String(id), inInventory: true, label: "Тенегрив", name: "Тенегрив", infoName: "Тенегрив", cost: 3, category: 0,
     baseManaCost: 3, baseAttack: 3, baseMaxHealth: 3, baseFlags: [], text: "Последний вздох: замешайте его, дайте +3/+3 и увеличьте стоимость на 3." } };
   const t = new Tracker({ cards: new Cards(cards) }, 1000);
   t.loadDeck(new Map([[String(id), 1]]), "x");
-  const state = (uid, zone, prev, cardId) => ({ CardNetUid: uid, CardId: cardId, CreatorCardId: 0, PreviousGameZoneType: prev, IsPremium: false,
-    CurrentPosition: { OwningPlayerUid: 1000, GameZoneName: zone }, AffectedAttributeName: [], AffectedAttributeValue: [] });
-  const send = (Type, card, more = {}) => t.processQueue({ Queue: [{ Type, ActingPlayerInstanceId: 1000, AffectedPlayersArray: [], MatchIntroPlayers: [], AffectedCardsArray: [card], ...more }] });
-  send(30025, state(50, 1, 4, id));
-  t.processQueue({ Queue: [{ Type: 10001, ActorCardNetUid: 50, AffectedPlayersArray: [], MatchIntroPlayers: [], AffectedCardsArray: [] },
-    { Type: 30016, ActingPlayerInstanceId: 1000, AffectedPlayersArray: [], MatchIntroPlayers: [], AffectedCardsArray: [state(51, 3, 1, id)] }] });
+  const state = (uid, zone, prev, attrs = {}) => ({ CardNetUid: uid, CardId: id, CreatorCardId: 0, PreviousGameZoneType: prev, IsPremium: false, Enchantments: [],
+    CurrentPosition: { OwningPlayerUid: 1000, GameZoneName: zone }, AffectedAttributeName: Object.keys(attrs).map(Number), AffectedAttributeValue: Object.values(attrs) });
+  const item = (Type, card, more = {}) => ({ Type, ActingPlayerInstanceId: 1000, AffectedPlayersArray: [], MatchIntroPlayers: [], AffectedCardsArray: card ? [card] : [], ...more });
+  t.processQueue({ Queue: [item(30025, state(50, 1, 4))] });
+  t.processQueue({ Queue: [item(30077, state(51, 6, 1, { 22: 3, 24: 3, 25: 3 })), item(10012, null, { ActorCardNetUid: 50, EffectTriggerType: 72 }),
+    item(30016, state(51, 6, 1, { 22: 6, 24: 6, 25: 6 })), item(30013, state(51, 3, 4)), item(20000)] });
   t.publish();
   assert.deepEqual(t.windowCards("deck").map(r => r[3]).filter(Boolean), ["cost 6, +3/+3"]);
+});
+
+// deck-wide buffs: the messages as in the recordings (Praetorian Commander 20261217-190340, Rimmen Purveyor 20261202-173739)
+const wideDb = Object.fromEntries([
+  [1, "Praetorian Commander", 0, "Creature - Imperial", 5], [2, "Khamira", 0, "Creature - Khajiit", 4], [3, "Master Swordsmith", 0, "Creature - Redguard", 4],
+  [4, "Shrewd Strategist", 0, "Creature - Imperial", 3], [5, "Rimmen Purveyor", 0, "Creature - Dark Elf", 3], [6, "Wolf", 0, "Creature - Wolf Animal", 2],
+  [7, "Cat", 0, "Creature - Khajiit MonsterHunterTarget", 1], [8, "Sword", 3, "Item", 2], [9, "Bolt", 1, "Action", 1], [10, "Assembled Titan", 0, "Creature - Factotum", 4],
+].map(([id, infoName, category, type, cost]) => [id, { id: String(id), baseId: String(id), inInventory: true, label: `карта ${id}`, name: `карта ${id}`, infoName, type, category, cost,
+  baseManaCost: cost, baseAttack: 2, baseMaxHealth: 2, baseFlags: [], text: "" }]));
+function wideMatch(deck) {
+  const lines = [], t = new Tracker({ cards: new Cards(wideDb), log: l => lines.push(l) }, 1000);
+  t.loadDeck(new Map(Object.entries(deck)), "x");
+  const card = (uid, id, zone, prev, attrs = {}, owner = 1000) => ({ CardNetUid: uid, CardId: id, CreatorCardId: 0, PreviousGameZoneType: prev, IsPremium: false, Enchantments: [],
+    CurrentPosition: { OwningPlayerUid: owner, GameZoneName: zone }, AffectedAttributeName: Object.keys(attrs).map(Number), AffectedAttributeValue: Object.values(attrs) });
+  const send = (...items) => { t.processQueue({ Queue: items.map(([Type, cards = [], more = {}]) => ({ Type, ActingPlayerInstanceId: 1000, AffectedPlayersArray: [], MatchIntroPlayers: [], AffectedCardsArray: cards, ...more })) }); t.publish(); };
+  const mods = () => Object.fromEntries(t.windowCards("deck").filter(r => r[3]).map(r => [r[0], `${r[1]}x ${r[3]}`]));
+  return { t, lines, card, send, mods };
+}
+
+test("deck-wide buffs: every matching face-down copy, never from the card text", () => {
+  const m = wideMatch({ 6: 3, 7: 2, 8: 2, 9: 1 });
+  m.send([30025, [m.card(50, 1, 1, 8)]], [10012, [], { ActorCardNetUid: 50, EffectTriggerType: 7 }], [20000]);
+  assert.deepEqual(m.mods(), { 6: "3x +1/+1", 7: "2x +1/+1" });
+  m.send([30025, [m.card(51, 2, 1, 8)]], [10012, [], { ActorCardNetUid: 51, EffectTriggerType: 8 }], [20000]);
+  assert.deepEqual(m.mods(), { 6: "3x +1/+1", 7: "2x +2/+2" });
+  m.send([30025, [m.card(52, 3, 1, 8)]]);
+  m.send([10005]);
+  assert.equal(m.mods()[8], "2x +1/+1");
+  m.send([30025, [m.card(60, 1, 1, 8, {}, 2000)]], [10012, [], { ActorCardNetUid: 60, EffectTriggerType: 7 }], [20000]);
+  assert.equal(m.mods()[6], "3x +1/+1");   // the opponent's
+  m.send([30013, [m.card(70, 6, 4, 2, { 22: 2, 24: 3, 25: 3 })]]);
+  assert.equal(m.mods()[6], "2x +1/+1");
+  assert.ok(m.lines.some(l => l.startsWith("MODCHECK ok") && l.includes("deck-wide")), m.lines.join("\n"));
+});
+
+test("deck-wide buffs by the consumed creature", () => {
+  const m = wideMatch({ 6: 3, 7: 2, 9: 1 });
+  m.send([30025, [m.card(50, 5, 1, 8)]], [30025, [m.card(51, 4, 1, 8)]]);
+  m.send([30085, [m.card(80, 7, 7, 4)], { ActorCardNetUid: 50 }]);
+  assert.deepEqual(m.mods(), { 7: "2x cost 0" });
+  m.send([30085, [m.card(81, 6, 7, 4)], { ActorCardNetUid: 51 }]);
+  assert.deepEqual(m.mods(), { 6: "3x +2/+2", 7: "2x cost 0" });
+});
+
+test("Assemble: the picked change is read off a visible Factotum", () => {
+  const m = wideMatch({ 6: 1, 10: 3 });
+  m.send([30013, [m.card(50, 10, 1, 8)]], [10012, [], { ActorCardNetUid: 50, EffectTriggerType: 13 }], [20000]);
+  const left = m.t.windowCards("deck").find(r => r[0] === "10")[1];
+  m.send([10012, [], { ActorCardNetUid: 50 }], [30016, [m.card(50, 10, 1, 8, { 22: 4, 24: 4, 25: 3 })]], [20000]);
+  assert.deepEqual(m.mods(), { 10: `${left}x +2/+1` });
+});
+
+test("the cost table is what the generator makes of the card export", { skip: !existsSync("tests/golden/cards.json") }, () => {
+  const table = JSON.parse(readFileSync("src/core/tracker/costcards.json", "utf8")), made = JSON.parse(execFileSync(process.execPath, ["tools/gen-costcards.mjs", "--print"], { encoding: "utf8" }));
+  assert.deepEqual(table, made);
 });
 
 test("banished cards per side, face-down ones left out", () => {

@@ -16,24 +16,7 @@ export function changesOtherCosts(name: string, text: string): boolean {
   return /\bcosts? (?:\d+ (?:more|less)\b|0\b|a minimum of)|\b(?:reduc|increas)\w* [^.]*\bcosts?\b/i.test(plain(text));
 }
 
-const CostChangeText = /costs?\s+(\d+)\s+(more|less)|([+-])(\d+)\s+(?:magicka\s+)?cost|(increase|raise|reduce|decrease|lower)s?\s+(?:its|their|the)?\s*cost\s+by\s+(\d+)/i;
-export function costChangeIn(text: string): number {
-  const c = CostChangeText.exec(text);
-  if (!c) return 0;
-  if (c[1] !== undefined) return Number(c[1]) * (c[2].toLowerCase() === "less" ? -1 : 1);
-  if (c[4] !== undefined) return Number(c[4]) * (c[3] === "-" ? -1 : 1);
-  const verb = c[5].toLowerCase();
-  return Number(c[6]) * (verb === "increase" || verb === "raise" ? 1 : -1);
-}
-
-// A card that shuffles itself back into the deck at another cost (Shadowmere: 3 more each time)
-export function returnsAtCost(name: string, text: string): number {
-  return name.length > 0 && plain(text).includes(`Shuffle ${name} into your deck`) ? costChangeIn(plain(text)) : 0;
-}
-
 const own = new Set<string>(ids.own), others = new Set<string>(ids.others);
-const returns = new Map<string, number>(Object.entries(ids.returns));
-export const selfReturnCost = (id: string) => returns.get(id);
 type Text = { Name: string; Text: string } | null;
 export const isOwnCostCard = (id: string, info: Text) => own.has(id) || (!!info && setsOwnCost(info.Name, info.Text));
 export const isCostChanger = (id: string, info: Text) => others.has(id) || (!!info && changesOtherCosts(info.Name, info.Text));

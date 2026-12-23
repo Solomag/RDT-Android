@@ -1,11 +1,14 @@
 // Card data the tracking reads, from the PC tracker's cards.json export (GameData on PC, the Il2Cpp inventory on the phone).
 // Mirrors GameData.MetaOf / InfoOf / NameOf / BaseAttribute / BaseFlag / DecodeDeckCode.
 
+import { isRace } from "./deckbuffs";
+
 export interface CardRecord {
   id: string; baseId: string; inInventory: boolean; label: string;
   name?: string; color?: string; cost?: number; category?: number; unique?: boolean; prophecy?: boolean; avatar?: boolean; maxCopies?: number;
   infoName?: string; type?: string; colors?: string; infoAvatar?: boolean; infoCost?: number; attack?: number; health?: number; text?: string;
   baseManaCost?: number; baseAttack?: number; baseMaxHealth?: number; baseFlags?: string[]; exportCode?: string;
+  races?: string[];   // creature types; the PC export has them only inside `type`
 }
 export type CardDb = Record<string, CardRecord>;
 
@@ -49,6 +52,14 @@ export class Cards {
     const c = this.rec(id);
     if (!c) return null;
     return { Name: c.infoName ?? "", Text: c.text ?? "", Avatar: !!c.infoAvatar, Cost: c.infoCost ?? 0, Colors: c.colors ?? "", Type: c.type ?? "" };
+  }
+
+  // The card's creature types by the game's internal (English) names
+  races(id: string): string[] {
+    const c = this.rec(id);
+    if (!c) return [];
+    const known = c.races ?? (c.type ?? "").split(" - ")[1]?.match(/All Creature Types|(?:Dark|High|Wood) Elf|Ash Creature|Blood Magic|\S+/g) ?? [];
+    return known.filter(isRace);
   }
 
   keyOf(cardId: number): string { const m = this.meta(String(cardId)); return m ? m.BaseId : String(cardId); }

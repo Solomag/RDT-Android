@@ -24,8 +24,6 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
   const klass = (name: string) => (p.cls ? p.cls(image, name) : image.class(name));
   const services = klass("SparkleServices.ServicesManager");
   const gameManager = klass("SPTESL.GameManager");
-  let textUtils: any = null;
-  try { textUtils = klass("SPTESL.DynamicTextUtilities"); } catch (_) { log("cards: no DynamicTextUtilities, raw descriptions"); }
   const attrClass = klass("SPTESL.AttributeType");
   const nested = (outer: string, ...path: string[]) => {
     let k = klass(outer);
@@ -35,7 +33,6 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
   // enum names from the game, the dump's values as the fallback (ColorSubType is nested: Inventory.CardType.ColorSubType)
   const subtypeNames = enumNames(() => klass("SPTESL.CardSubtype"), CARD_SUBTYPES);
   const colorNames = enumNames(() => nested("Inventory", "CardType", "ColorSubType"), ["None", "Strength", "Intelligence", "Willpower", "Agility", "Endurance", "Neutral"]);
-  const describe = textUtils?.methods.find((m: any) => m.name === "GetFixedUpCardDescription" && m.parameterCount === 1 && m.parameters[0].type.name === "SPTESL.Card");
   const cache = new Map<string, CardRecord | null>();
   let codeTable: any = null;
   let failures = 0;
@@ -107,6 +104,7 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
         else if (name === "Spell" || name === "Shout") { if (type.length === 0) type.push("Action"); }
         else if (name.length > 0 && !["Double", "HasAction", "HasAbility", "Neutral", ...COLORS].includes(name)) races.push(name.replace(/_/g, " "));
       }
+      rec.races = races.map(r => r.replace(/_/g, " "));
       rec.type = type.join(", ") + (races.length > 0 ? ` - ${races.join(" ")}` : "");
       if (noData) {
         rec.name = rec.infoName || rec.name;
@@ -121,10 +119,8 @@ export function gameCardSource(p: TeslPort, log: (m: string) => void): CardSourc
       rec.baseMaxHealth = intAttr(ATTR.MaxHealth);
       rec.attack = creature || rec.baseAttack > 0 ? rec.baseAttack : -1;
       rec.health = creature || rec.baseAttack > 0 ? rec.baseMaxHealth : -1;
-      let raw = "";
-      try { raw = describe ? str(describe.invoke(card)) : str(card.field("Description").value); }
-      catch (_) { try { raw = str(card.field("Description").value); } catch (_) { raw = ""; } }
-      rec.text = cleanCardText(raw);
+      // the raw field, not the shown (localized) text: it stays English in every game language, as the rules on it need
+      try { rec.text = cleanCardText(str(card.field("Description").value)); } catch (_) { rec.text = ""; }
       rec.baseFlags = [];
       for (const [name, n] of KEYWORDS) {
         let on = false;

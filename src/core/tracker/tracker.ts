@@ -3,7 +3,8 @@
 // compares them ("UI deck", "UI opp", "CHECK:"). Input: decoded HistoryQueue objects (proto/decode.ts or the phone adapter).
 // Not ported yet (no effect on a replay): clock, pools.txt restore, stats/upload, opponent profiles and deck library choices.
 import { Cards, CardMeta } from "./cards";
-import { costChangeIn, isCostChanger, isOwnCostCard, selfReturnCost } from "./costcards";
+import { isCostChanger, isOwnCostCard } from "./costcards";
+import { addDelta, assembledBuff, buffMatches, DeckBuff, DeckBuffs, deltaLabel, TriggerAssemble, TriggerPilfer, TriggerSummon, TypeConsume } from "./deckbuffs";
 
 export class OverlayRow {
   Id = ""; Name = ""; Color = ""; Cost = -1; Category = 1; Unique = false; Prophecy = false;
@@ -25,7 +26,7 @@ export interface TrackerEnv {
   log?: (line: string) => void;
 }
 
-const ZoneAvatarBoard = 2, ZoneDeck = 3, ZoneHand = 4, ZoneView = 15, ZoneRemoveFromGame = 7, ZoneDeathrattle = 17;
+const ZoneCreatureBoard = 1, ZoneBoard = 5, ZoneAvatarBoard = 2, ZoneDeck = 3, ZoneHand = 4, ZoneView = 15, ZoneRemoveFromGame = 7, ZoneDeathrattle = 17;
 const ZoneAvatarDeck = 10, ZoneAvatarCemetery = 11, ZoneHeroPowerBoard = 12;
 const ZoneTypeDeck = 2;
 const TypeFullCardRefresh = 30025, TypeFullGameState = 11, TypeGameEnd = 10002, TypeTurnStart = 10005, TypePlayCard = 10007;
@@ -39,7 +40,6 @@ const KeywordEnum = ["Charge", "Taunt", "Cover", "Deathtouch", "Breakthrough", "
 const KeywordShown = ["Charge", "Guard", "Cover", "Lethal", "Breakthrough", "Ward", "Regenerate", "Drain"];
 const AttrManaCost = 22, AttrAttack = 24, AttrMaxHealth = 25;
 const EnchantmentStandard = 2;
-const StatBuffText = /\+(\d+)\/\+(\d+)/;
 
 const inc = <K>(m: Map<K, number>, k: K, by = 1) => m.set(k, (m.get(k) ?? 0) + by);
 const ordinal = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
@@ -110,9 +110,10 @@ export class Tracker {
   private fullStateInQueue = false;
   private syncAfterState = false;
   private serverCountVersion = 0; private stateCountVersion = 0;
-  private selfReturnLevel = new Map<number, number>();
-  private selfReturnsByKey = new Map<string, number>();
-  private ownCost = new Map<number, number>();
+  private ownState = new Map<number, [number, string]>();        // own card uid -> [queue it came in, its attribute label]
+  private queueSeq = 0;
+  private wideMods = new Map<string, [number, number, number]>(); // row -> attack, health, cost of its unseen copies in the deck
+  private pendingAssemble = 0; private assembledSeq = -1;         // Assemble picks not seen on a Factotum yet; the header of the last one seen
   private oppBackToHand = new Map<string, number>();
   private oppBackToHandUid = new Map<number, boolean>();
   private graveyardIssue = "";
@@ -230,10 +231,11 @@ export class Tracker {
 
   private resetCardEvents() {
     for (const m of [this.uidZone, this.uidKey, this.drawnUid, this.unknownLeftUid, this.unknownLeftZone, this.viewFromDeck, this.deckMods,
-      this.selfReturnLevel, this.selfReturnsByKey, this.ownCost, this.buffedBy, this.cardIds, this.opponentSeen, this.oppBackToHand,
+      this.ownState, this.wideMods, this.buffedBy, this.cardIds, this.opponentSeen, this.oppBackToHand,
       this.oppBackToHandUid, this.nonDeckUid, this.uidOwner, this.opponentCreated, this.myCreated, this.myBanished, this.oppBanished,
       this.banishedUid, this.goneUid, this.firstCardId, this.copyUid, this.avatarUid, this.changedSeen] as Map<any, any>[]) m.clear();
     this.unknownEntered = 0;
+    this.pendingAssemble = 0; this.assembledSeq = -1;
     this.reconciled = 0;
     this.lastEventsDiff = Number.MIN_SAFE_INTEGER;
     this.maxEventsDiff = this.eventsDiffChanges = this.traceDumps = 0;
@@ -260,6 +262,7 @@ export class Tracker {
   processQueue(queue: any, isPast?: boolean) {
     const local = this.local;
     if (local <= 0) { this.log("Events: local player id unknown"); return; }
+    this.queueSeq++;
     this.queueStartCount = this.serverDeckCount;
     this.ownLeftInQueue = this.ownEnteredInQueue = 0;
     this.oppFromDeck = [];
@@ -314,16 +317,18 @@ export class Tracker {
       const acting = item.ActingPlayerInstanceId;
       if (type === TypeTurnStart && !this.replayingPast) {
         this.turnStarts++;
+        if (acting === local) this.deckBuffsAtTurnStart(local);
         if (this.firstPlayer === 0) this.firstPlayer = acting;
       } else if (type === TypePlayCard) this.plays.push([acting, item.ActorCardNetUid]);
       for (const player of item.AffectedPlayersArray ?? []) {
         if (!player || !player.ValidDeckCount) continue;
         if (player.PlayerUid === local) { this.serverDeckCount = player.DeckCardCount; this.serverCountVersion++; }
       }
-      if (type >= 10000 && type < 20000) { this.headerActor = item.ActorCardNetUid; this.headerSeq++; }
+      if (type >= 10000 && type < 20000) { this.headerActor = item.ActorCardNetUid; this.headerSeq++; this.deckBuffOfHeader(item, local); }
       else if (type === 20000) this.headerActor = 0;
       const typeName = String(type);
       for (const card of item.AffectedCardsArray ?? []) if (card) this.onHistoryCard(card, type, typeName, local);
+      if (type === TypeConsume) this.deckBuffOfConsume(item, local);
       if (type === TypeGameEnd && !this.replayingPast) this.onGameEnd();
     }
   }
@@ -432,7 +437,6 @@ export class Tracker {
       return;
     }
     if (this.replayingPast) return;
-    this.rememberCost(card, uid);
 
     let key: string | undefined;
     if (cardId !== 0 && !changed) {
@@ -440,6 +444,8 @@ export class Tracker {
       this.uidKey.set(uid, key);
       if (this.unknownLeftUid.delete(uid)) { this.unknownLeftZone.delete(uid); this.markLeft(uid, key, "identified later"); }
     } else key = this.uidKey.get(uid);
+
+    if (key !== undefined) this.rememberState(card, uid, key, type);
 
     const lastZone = this.uidZone.get(uid);
     const known = lastZone !== undefined;
@@ -451,11 +457,11 @@ export class Tracker {
     if (zone === ZoneView && wasInDeck) this.viewFromDeck.set(uid, true); else this.viewFromDeck.delete(uid);
     if (type === TypeFullCardRefresh && (!known || lastZone === zone)) {
       this.uidZone.set(uid, zone);
-      if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, type, typeName, false);
+      if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, typeName, false);
       return;
     }
     this.uidZone.set(uid, zone);
-    if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, type, typeName, !wasInDeck);
+    if (inDeck && key !== undefined) this.readDeckMods(card, uid, key, typeName, !wasInDeck);
 
     if (zone === ZoneRemoveFromGame && creator === 0 && !this.nonDeckUid.has(uid) && key !== undefined) this.markGone(uid, key, "banished");
 
@@ -488,69 +494,107 @@ export class Tracker {
     }
   }
 
-  private rememberCost(card: any, uid: number) {
+  // The label of a message with the card's attributes; undefined without them
+  private stateLabel(card: any, key: string): string | undefined {
     const names: number[] = card.AffectedAttributeName ?? [], values: number[] = card.AffectedAttributeValue ?? [];
-    if (names.length !== values.length) return;
-    for (let i = 0; i < names.length; i++) if (names[i] === AttrManaCost) { this.ownCost.set(uid, values[i]); return; }
+    return names.length === 0 || names.length !== values.length ? undefined : this.attributeLabel(card, names, values, key);
   }
 
-  private readDeckMods(card: any, uid: number, key: string, type: number, typeName: string, entering: boolean) {
-    const names: number[] = card.AffectedAttributeName ?? [], values: number[] = card.AffectedAttributeValue ?? [];
-    if (names.length === 0 || names.length !== values.length) {
-      const buff = type === 30016 || type === 30079 || type === 30048 || type === 30083;
-      if (!buff && !(entering && type !== TypeCreateToken && type !== TypeFullGameState)) return;
-      const actorId = this.cardIds.get(this.headerActor);
-      if (this.headerActor === 0 || actorId === undefined) return;
-      const actor = this.cards.info(String(actorId));
-      if (!actor) return;
-      const text = actor.Text.replace(/<[^>]+>/g, "");
-      const self = this.keyOf(actorId) === key;
-      const known = self ? selfReturnCost(String(actorId)) : undefined;
-      if (self && (!entering || (known === undefined && text.toLowerCase().indexOf("deck") < 0))) return;
-      const m = StatBuffText.exec(text);
-      const costDelta = known ?? (self ? costChangeIn(text) : 0);
-      if (!m && costDelta === 0) {
-        if (entering) this.log(`Events: deck card ${this.label(key)} uid=${uid} entered via ${actor.Name} (${typeName}), no change found in its text`);
-        return;
-      }
-      let level = 1;
-      if (self) {
-        let prev = -1;
-        const baseCostNow = this.cards.baseAttribute(key, "ManaCost");
-        const lastCost = this.ownCost.get(this.headerActor);
-        if (costDelta !== 0 && baseCostNow >= 0 && lastCost !== undefined) prev = Math.max(0, Math.trunc((lastCost - baseCostNow) / costDelta));
-        const saved = this.selfReturnLevel.get(this.headerActor);
-        if (prev < 0 && saved !== undefined) prev = saved;
-        const selfRow = this.rowById!.get(key);
-        if (prev < 0 && selfRow && selfRow.Total - selfRow.Copies <= 1) prev = this.selfReturnsByKey.get(key) ?? 0;
-        level = Math.max(0, prev) + 1;
-        this.selfReturnLevel.set(uid, level);
-        this.selfReturnsByKey.set(key, level);
-      }
-      const found: string[] = [];
-      if (costDelta !== 0) {
-        const baseCostNow = this.cards.baseAttribute(key, "ManaCost");
-        if (baseCostNow >= 0) found.push(`cost ${Math.max(0, baseCostNow + costDelta * level)}`);
-      }
-      if (m) found.push(`+${Number(m[1]) * level}/+${Number(m[2]) * level}`);
-      let inferred = found.join(", ");
-      if (self) {
-        if (this.deckMods.get(uid) === inferred) return;
-        this.deckMods.set(uid, inferred);
-      } else {
-        if (this.buffedBy.get(uid) === this.headerSeq) return;
-        this.buffedBy.set(uid, this.headerSeq);
-        this.deckMods.set(uid, addStats(this.deckMods.get(uid), inferred));
-        inferred = this.deckMods.get(uid)!;
-      }
-      this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${inferred} (from the text of ${actor.Name}, ${typeName}${self ? `, return ${level}` : ""})`);
-      return;
+  private rememberState(card: any, uid: number, key: string, type: number) {
+    const label = this.stateLabel(card, key);
+    if (label === undefined) return;
+    const before = this.ownState.get(uid)?.[1] ?? "";   // nothing sent yet: an unmodified card
+    this.ownState.set(uid, [this.queueSeq, label]);
+    const buff = type === 30016 || type === 30079 || type === 30048 || type === 30083;   // buff, keyword; one or several cards
+    if (!buff || this.pendingAssemble === 0 || this.assembledSeq === this.headerSeq || !this.cards.races(key).includes("Factotum")) return;
+    this.pendingAssemble--;
+    this.assembledSeq = this.headerSeq;
+    const picked = assembledBuff(before, label, this.cards.baseAttribute(key, "ManaCost"));
+    if (picked.attack || picked.health || picked.cost) this.applyDeckBuff(picked, null);
+    else this.log(`Events: Assemble pick seen on ${this.label(key)} uid=${uid}: a keyword, not shown on the deck rows`);
+  }
+
+  // A card entering the deck face down comes without attributes, but it keeps its uid and the server sends its changed
+  // state just before, in the same message (Shadowmere, Journey to Sovngarde: 27 of 27 in the recordings). An older state
+  // is not used: what the card had on the board or in the hand is gone in the deck.
+  private readDeckMods(card: any, uid: number, key: string, typeName: string, entering: boolean) {
+    let label = this.stateLabel(card, key), from = "";
+    if (label === undefined) {
+      if (!entering) return;
+      const last = this.ownState.get(uid);
+      label = last && last[0] === this.queueSeq ? last[1] : "";
+      from = ` (its state before entering, ${typeName})`;
+      const actor = this.cardIds.get(this.headerActor);
+      if (label === "" && actor !== undefined) this.log(`Events: deck card ${this.label(key)} uid=${uid} entered via ${this.label(this.keyOf(actor))} (${typeName}) without a changed state`);
     }
-    const label = this.attributeLabel(card, names, values, key);
     if (this.deckMods.get(uid) === label) return;
     if (label.length === 0) { this.deckMods.delete(uid); return; }
     this.deckMods.set(uid, label);
-    this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${label}`);
+    this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${label}${from}`);
+  }
+
+  // ---- deck-wide buffs (deckbuffs.ts) ----
+
+  private deckBuffOf(uid: number, local: number): DeckBuff | undefined {
+    const id = this.cardIds.get(uid);
+    if (this.replayingPast || id === undefined || this.uidOwner.get(uid) !== local) return undefined;
+    const name = this.cards.info(String(id))?.Name;
+    return DeckBuffs.find(b => b.card === name);
+  }
+
+  private deckBuffOfHeader(item: any, local: number) {
+    if (item.EffectTriggerType === TriggerAssemble && !this.replayingPast && this.uidOwner.get(this.headerActor) === local) { this.pendingAssemble++; return; }
+    const buff = this.deckBuffOf(this.headerActor, local);
+    if (buff && (buff.on === "summon" && item.EffectTriggerType === TriggerSummon || buff.on === "pilfer" && item.EffectTriggerType === TriggerPilfer))
+      this.applyDeckBuff(buff, null);
+  }
+
+  // The creature to consume is picked first, so this comes messages after the summon; the item itself names the consuming card
+  private deckBuffOfConsume(item: any, local: number) {
+    const buff = this.deckBuffOf(item.ActorCardNetUid, local);
+    if (buff?.on !== "consume") return;
+    for (const card of item.AffectedCardsArray ?? []) {
+      const id = card ? card.CardId || this.cardIds.get(card.CardNetUid) : 0;
+      if (id) { this.applyDeckBuff(buff, this.keyOf(id)); return; }
+    }
+  }
+
+  private deckBuffsAtTurnStart(local: number) {
+    this.pendingAssemble = 0;
+    for (const [uid, zone] of [...this.uidZone]) {
+      if (zone !== ZoneCreatureBoard && zone !== ZoneBoard) continue;
+      const buff = this.deckBuffOf(uid, local);
+      if (buff?.on === "turn") { this.headerSeq++; this.applyDeckBuff(buff, null); }
+    }
+  }
+
+  // Known copies in the deck get the change in their own label, the unseen ones per row
+  private applyDeckBuff(buff: DeckBuff, target: string | null) {
+    const hit: string[] = [];
+    for (const row of this.deckRows ?? []) {
+      if (!buffMatches(this.cards, buff, row.Id, target)) continue;
+      hit.push(row.Name);
+      const baseCost = this.cards.baseAttribute(row.Id, "ManaCost");
+      for (const [uid, zone] of this.uidZone) {
+        if (zone !== ZoneDeck || this.uidKey.get(uid) !== row.Id || this.buffedBy.get(uid) === this.headerSeq) continue;
+        this.buffedBy.set(uid, this.headerSeq);
+        this.deckMods.set(uid, addDelta(this.deckMods.get(uid), buff, baseCost));
+      }
+      const sum = this.wideMods.get(row.Id) ?? [0, 0, 0];
+      this.wideMods.set(row.Id, [sum[0] + buff.attack, sum[1] + buff.health, sum[2] + buff.cost]);
+    }
+    this.log(`Events: deck-wide ${buff.card}${target !== null ? ` (consumed ${this.label(target)})` : ""}: ${deltaLabel(buff.attack, buff.health, buff.cost, -1)} to ${hit.join(", ") || "no row"}`);
+  }
+
+  private wideLabel(key: string): string {
+    const sum = this.wideMods.get(key);
+    return sum ? deltaLabel(sum[0], sum[1], sum[2], this.cards.baseAttribute(key, "ManaCost")) : "";
+  }
+
+  private unseenInDeck(row: OverlayRow): number {
+    let known = 0;
+    for (const [uid, zone] of this.uidZone) if (zone === ZoneDeck && this.uidKey.get(uid) === row.Id) known++;
+    return Math.max(0, row.RawRemaining - known);
   }
 
   // The card's own text sets its cost (Alduin: "Costs 2 less for each Dragon in your discard pile."), so a different
@@ -564,7 +608,7 @@ export class Tracker {
       if (e.Type !== EnchantmentStandard) continue;
       const source = String(e.SourceCardId);
       if (this.keyOf(e.SourceCardId) === key) own = true;
-      else if (isCostChanger(source, this.cards.info(source))) return false;
+      else if (!e.SourceCardId || isCostChanger(source, this.cards.info(source))) return false;   // no source given: may be the cost
     }
     return own;
   }
@@ -612,6 +656,12 @@ export class Tracker {
       this.log(`MODCHECK ok: ${this.label(key)} ${how} as '${actual}' as predicted (deck uid ${matched})`);
       return;
     }
+    const wide = this.wideLabel(key);
+    if (wide.length > 0 && (wide === actual || actual.length === 0)) {
+      this.log(wide === actual ? `MODCHECK ok: ${this.label(key)} ${how} as '${actual}' as predicted (deck-wide)`
+        : `MODCHECK MISMATCH: ${this.label(key)} ${how} unmodified, predicted deck-wide '${wide}'`);
+      return;
+    }
     if (actual.length === 0) {
       if (modified.length > 0 && modified.length >= remaining)
         this.log(`MODCHECK MISMATCH: ${this.label(key)} ${how} unmodified, predicted only ${this.predictedLabels(modified)}`);
@@ -649,6 +699,14 @@ export class Tracker {
       if (!counts) byRow.set(key, counts = new Map());
       inc(counts, label);
     }
+    if (this.wideMods.size > 0)
+      for (const row of this.deckRows ?? []) {
+        const wide = this.wideLabel(row.Id), unseen = wide.length > 0 ? this.unseenInDeck(row) : 0;
+        if (unseen <= 0) continue;
+        let counts = byRow.get(row.Id);
+        if (!counts) byRow.set(row.Id, counts = new Map());
+        counts.set(wide, (counts.get(wide) ?? 0) + unseen);
+      }
     return byRow;
   }
 
@@ -783,7 +841,10 @@ export class Tracker {
       keep.push(row);
     }
     this.deckRows = keep;
+    const wide = [...this.wideMods], picks = this.pendingAssemble;   // the state does not tell what face-down cards got
     this.resetCardEvents();
+    for (const [key, sum] of wide) this.wideMods.set(key, sum);
+    this.pendingAssemble = picks;
     if (!state.DuringMulligan && this.turnStarts === 0) {
       this.turnStarts = 1;
       if (this.firstPlayer === 0) { this.resumed = true; this.firstPlayer = -1; }
@@ -1069,21 +1130,6 @@ export class Tracker {
 }
 
 function sortRows(rows: OverlayRow[]) { rows.sort((a, b) => (a.Cost - b.Cost) || ordinal(a.Name, b.Name)); }
-
-function addStats(before: string | undefined, add: string): string {
-  if (!before) return add;
-  let attack = 0, health = 0, any = false;
-  const rest: string[] = [];
-  for (const label of [before, add])
-    for (const raw of label.split(",")) {
-      const part = raw.trim();
-      const m = /^([+-]\d+)\/([+-]\d+)$/.exec(part);
-      if (m) { attack += Number(m[1]); health += Number(m[2]); any = true; }
-      else if (part.length > 0 && !rest.includes(part)) rest.push(part);
-    }
-  if (any && (attack !== 0 || health !== 0)) rest.push(`${attack >= 0 ? "+" : ""}${attack}/${health >= 0 ? "+" : ""}${health}`);
-  return rest.join(", ");
-}
 
 function modCore(label: string | undefined): string {
   if (!label) return "";

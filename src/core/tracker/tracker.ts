@@ -516,7 +516,8 @@ export class Tracker {
     const known = lastZone !== undefined;
     const wasInDeck = known
       ? lastZone === ZoneDeck || (lastZone === ZoneView && this.viewFromDeck.has(uid))
-      : this.incrementalState ? zone === ZoneDeck || creator === 0 && key !== undefined && this.inOurDeck(cardId) > 0 && this.leftDeckInGap(card, key)
+      : this.incrementalState ? zone === ZoneDeck || key !== undefined && this.inOurDeck(cardId) > 0 &&
+        (creator === 0 ? this.leftDeckInGap(card, key) : !fromTheirs && this.copyLeftInGap(card, uid, key))
       : !fromTheirs && (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 || type === TypeDrawForMulligan || type === TypeRedrawForMulligan ||
         (type === TypeFullGameState && creator === 0) ||
         // a card of the deck shown or changed there for the first time; a new one is created (30005) or moved in
@@ -988,11 +989,20 @@ export class Tracker {
     return -1;
   }
 
+  // A created card out of the deck after the gap: one of the copies we saw shuffled in. One made and drawn in the gap was never counted.
+  private copyLeftInGap(card: any, uid: number, key: string): boolean {
+    if ((card.PreviousGameZoneType & ZoneTypeDeck) === 0 || (this.rowById!.get(key)?.Copies ?? 0) <= 0) return false;
+    this.copyUid.set(uid, true);   // markLeft takes it off the copies
+    return true;
+  }
+
   // A card that died in the gap has a new uid: it is the one drawn before, unless the state shows more of them (banished and
   // stolen ones are not in it). A card made in the gap has its creator in the state (all of them in the recordings); one with
   // neither a creator nor a zone it came from is ours only while the server has fewer cards in the deck than the tracking.
   private leftDeckInGap(card: any, key: string): boolean {
-    if ((this.stateOut.get(key) ?? 0) <= (this.rowById!.get(key)?.Drawn ?? 0) - (this.goneBefore.get(key) ?? 0)) return false;
+    let before = (this.rowById!.get(key)?.Drawn ?? 0) - (this.goneBefore.get(key) ?? 0);
+    for (const [uid, drawn] of this.drawnUid) if (drawn === key && this.nonDeckUid.has(uid) && !this.goneUid.has(uid)) before--;   // not in stateOut either
+    if ((this.stateOut.get(key) ?? 0) <= before) return false;
     return (card.PreviousGameZoneType & ~ZoneTypeNone) !== 0 || this.stateCount < 0 || this.trackedInDeck() > this.stateCount;
   }
 

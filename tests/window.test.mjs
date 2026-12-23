@@ -261,6 +261,36 @@ test("a banished card that came back and died while no messages came is not one 
   }
 });
 
+test("a created copy in the deck, drawn while no messages came, is taken off its row", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 }), shown = () => m.t.windowCards("deck").filter(r => r[0] === "6").reduce((n, r) => n + r[1], 0);
+  playedMatch(m);
+  const before = shown();
+  m.send([30005, [{ ...m.card(70, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })]);
+  assert.equal(shown(), before + 1);
+  m.send([11, [], state(m, 7, [...table(m), { ...m.card(90, 6, 4, 2), CreatorCardId: 5 }])]);
+  assert.equal(shown(), before);
+  assert.match(check(m), /CHECK: OK .*deck diff 0/);
+});
+
+test("a copy made and drawn while no messages came is not taken off its row", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  const before = left(m, "6");
+  m.send([11, [], state(m, 7, [...table(m), { ...m.card(90, 6, 4, 2), CreatorCardId: 5 }])]);
+  assert.equal(left(m, "6"), before);
+});
+
+test("a card drawn while no messages came is counted though a created copy was drawn before", () => {
+  const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+  playedMatch(m);
+  const before = left(m, "6"), created = { ...m.card(70, 6, 3, 16), CreatorCardId: 5 };
+  m.send([30005, [created]]);
+  m.send([30013, [{ ...m.card(70, 6, 4, 2), CreatorCardId: 5 }]]);
+  assert.equal(left(m, "6"), before);
+  m.send([11, [], state(m, 7, [...table(m), { ...m.card(70, 6, 4, 2), CreatorCardId: 5 }, fresh(m, 91, 6, 2, 4)])]);
+  assert.equal(left(m, "6"), before - 1);
+});
+
 test("a card made while no messages came is not taken off the deck", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

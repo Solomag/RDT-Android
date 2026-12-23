@@ -992,6 +992,7 @@ export class Tracker {
   // A created card out of the deck after the gap: one of the copies we saw shuffled in. One made and drawn in the gap was never counted.
   private copyLeftInGap(card: any, uid: number, key: string): boolean {
     if ((card.PreviousGameZoneType & ZoneTypeDeck) === 0 || (this.rowById!.get(key)?.Copies ?? 0) <= 0) return false;
+    if (this.stateCount >= 0 && this.trackedInDeck() <= this.stateCount) return false;   // the server misses none: made and drawn in the gap
     this.copyUid.set(uid, true);   // markLeft takes it off the copies
     return true;
   }

@@ -280,6 +280,22 @@ test("a copy made and drawn while no messages came is not taken off its row", ()
   assert.equal(left(m, "6"), before);
 });
 
+test("a copy made and drawn while no messages came is not taken for the copy shuffled in before", () => {
+  for (const restarted of [false, true]) {
+    const deck = { 6: 3, 7: 3, 8: 3 }, drawn = () => m.t.deckRows.find(r => r.Id === "6").Drawn;
+    let m = wideMatch(deck);
+    playedMatch(m);
+    m.send([30005, [{ ...m.card(70, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })]);
+    const before = drawn();
+    if (restarted) { const text = m.t.snapshot(); m = wideMatch(deck); m.t.offerSnapshot(text); }
+    m.send([11, [], state(m, 8, [...table(m), { ...m.card(90, 6, 4, 2), CreatorCardId: 5 }])]);
+    assert.equal(drawn(), before);
+    m.send([30013, [{ ...m.card(70, 6, 4, 2), CreatorCardId: 5 }], decks({ 1000: 7 })]);
+    assert.equal(drawn(), before + 1);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
 test("a card drawn while no messages came is counted though a created copy was drawn before", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

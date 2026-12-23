@@ -37,6 +37,7 @@ const KeywordAttributes = [28, 29, 30, 31, 46, 47, 48, 70];
 const KeywordEnum = ["Charge", "Taunt", "Cover", "Deathtouch", "Breakthrough", "Ward", "Regenerate", "Drain"];
 const KeywordShown = ["Charge", "Guard", "Cover", "Lethal", "Breakthrough", "Ward", "Regenerate", "Drain"];
 const AttrManaCost = 22, AttrAttack = 24, AttrMaxHealth = 25;
+const SelfCostText = /(^|[.!]\s*)(This card |This creature )?Costs \d+ (less|more)\b/;
 const StatBuffText = /\+(\d+)\/\+(\d+)/;
 const CostChangeText = /costs?\s+(\d+)\s+(more|less)|([+-])(\d+)\s+(?:magicka\s+)?cost|(increase|raise|reduce|decrease|lower)s?\s+(?:its|their|the)?\s*cost\s+by\s+(\d+)/i;
 
@@ -111,6 +112,7 @@ export class Tracker {
   private serverCountVersion = 0; private stateCountVersion = 0;
   private selfReturnLevel = new Map<number, number>();
   private selfReturnsByKey = new Map<string, number>();
+  private selfCost = new Map<string, boolean>();
   private ownCost = new Map<number, number>();
   private oppBackToHand = new Map<string, number>();
   private oppBackToHandUid = new Map<number, boolean>();
@@ -557,13 +559,25 @@ export class Tracker {
     this.log(`Events: deck card ${this.label(key)} uid=${uid} modified: ${label}`);
   }
 
+  // PC HasSelfCostText: the card's own text sets its cost (Alduin: "Costs 2 less for each Dragon in your discard
+  // pile."), so a different cost is not a modification. English card text only.
+  private hasSelfCostText(id: string): boolean {
+    const cached = this.selfCost.get(id);
+    if (cached !== undefined) return cached;
+    const info = this.cards.info(id);
+    if (!info) return false;
+    const result = SelfCostText.test(info.Text.replace(/<[^>]+>/g, " ").trim());
+    this.selfCost.set(id, result);
+    return result;
+  }
+
   private attributeLabel(names: number[], values: number[], id: string): string {
     const attributes = new Map<number, number>();
     for (let i = 0; i < names.length; i++) attributes.set(names[i], values[i]);
     const parts: string[] = [];
     const baseCost = this.cards.baseAttribute(id, "ManaCost");
     const cost = attributes.get(AttrManaCost);
-    if (cost !== undefined && baseCost >= 0 && cost !== baseCost) parts.push(`cost ${cost}`);
+    if (cost !== undefined && baseCost >= 0 && cost !== baseCost && !this.hasSelfCostText(id)) parts.push(`cost ${cost}`);
     const baseAttack = this.cards.baseAttribute(id, "Attack"), baseHealth = this.cards.baseAttribute(id, "MaxHealth");
     let attack = attributes.get(AttrAttack), health = attributes.get(AttrMaxHealth);
     if ((attack !== undefined || health !== undefined) && baseAttack >= 0 && baseHealth >= 0) {

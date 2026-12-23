@@ -377,6 +377,33 @@ test("the copy known in the deck is taken before one made and drawn while no mes
   }
 });
 
+test("a card made while no messages came and put into the deck face down is a copy there", () => {
+  for (const order of [0, 1]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([11, [], state(m, 7, [...table(m), made(m, 103)])]);
+    m.send([30013, [m.card(103, 0, 3, 4)], decks({ 1000: 8 })]);
+    assert.deepEqual(row(m, "6"), [3, 1]);
+    m.send([30005, [{ ...m.card(111, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 9 })]);
+    const drawn = [made(m, 112), made(m, 103)];
+    m.send([11, [], state(m, 7, [...table(m), ...(order ? drawn.reverse() : drawn)])]);
+    assert.deepEqual(row(m, "6"), [2, 0]);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
+test("a card with a known copy in the deck is taken before one that may be the unknown card", () => {
+  for (const order of [0, 1]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([30005, [{ ...m.card(70, 9, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })], [30084, [m.card(60, 0, 3, 16)], decks({ 1000: 9 })]);
+    const drawn = [made(m, 106, 7), made(m, 105, 9)];
+    m.send([11, [], state(m, 8, [...table(m), ...(order ? drawn.reverse() : drawn)])]);
+    assert.deepEqual(row(m, "9"), [0, 0]);
+    assert.equal(m.t.unknownEntered, 1);
+  }
+});
+
 test("a card made while no messages came is not taken off the deck", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

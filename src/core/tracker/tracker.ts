@@ -929,7 +929,7 @@ export class Tracker {
       return;
     }
     let row = this.rowById!.get(key);
-    if (creator === 0 && row && row.Drawn > 0) {
+    if (creator === 0 && !this.nonDeckUid.has(uid) && row && row.Drawn > 0) {   // face down a created card does not tell its creator
       row.Drawn--;
       this.versionLeft(row, -1);
       if (this.unknownLeftUid.size > 0) row.Sure++;
@@ -1035,9 +1035,9 @@ export class Tracker {
   private continueFromState(state: any, local: number) {
     this.pastHistoryQueue = state.HistoryQueue;
     this.fullStateInQueue = true;
-    // drawn last first; created ones at the end, those we know in the deck before the new ones: the server's number tells of a
-    // new one only when all the others are off it
-    const order = (card: any) => card.CreatorCardId !== 0 ? (this.uidZone.has(card.CardNetUid) ? 2 : 3) : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
+    // drawn last first; created ones at the end, those known in the deck by uid, then by their copies: the server's number tells
+    // of a new one only when all the others are off it
+    const order = (card: any) => card.CreatorCardId !== 0 ? (this.uidZone.has(card.CardNetUid) ? 2 : (this.rowById!.get(this.keyOf(card.CardId))?.Copies ?? 0) > 0 ? 3 : 4) : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
     const cards = this.stateCards(state).sort((a, b) => order(a) - order(b));
     this.stateOut.clear();
     this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone - (this.cameBack.get(r.Id) ?? 0)]));

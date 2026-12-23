@@ -352,6 +352,31 @@ test("a created card drawn while no messages came is the unknown one that entere
   }
 });
 
+test("one created card not in the deck list takes one unknown card, whatever their number", () => {
+  for (const gap of [false, true]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([30084, [m.card(60, 0, 3, 16)], decks({ 1000: 8 })]);
+    m.send([30084, [m.card(61, 0, 3, 16)], decks({ 1000: 9 })]);
+    m.send(gap ? [11, [], state(m, 8, [...table(m), made(m, 90, 9)])] : [30013, [made(m, 90, 9)], decks({ 1000: 8 })]);
+    assert.deepEqual(row(m, "9"), [0, 0]);
+    assert.equal(m.t.unknownEntered, 1);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
+test("the copy known in the deck is taken before one made and drawn while no messages came", () => {
+  for (const order of [0, 1]) {
+    const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
+    playedMatch(m);
+    m.send([30005, [{ ...m.card(70, 6, 3, 16), CreatorCardId: 5 }], decks({ 1000: 8 })]);
+    const drawn = [made(m, 90), made(m, 70)];
+    m.send([11, [], state(m, 7, [...table(m), ...(order ? drawn.reverse() : drawn)])]);
+    assert.deepEqual(row(m, "6"), [2, 0]);
+    assert.match(check(m), /CHECK: OK .*deck diff 0/);
+  }
+});
+
 test("a card made while no messages came is not taken off the deck", () => {
   const m = wideMatch({ 6: 3, 7: 3, 8: 3 });
   playedMatch(m);

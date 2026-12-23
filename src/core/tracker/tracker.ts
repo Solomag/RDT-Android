@@ -892,10 +892,13 @@ export class Tracker {
       }
       row = this.addRow(key, this.label(key), this.cards.meta(key));
       row.Total++;
-      if (this.unknownEntered > 0) this.unknownEntered--;
+      this.unknownEntered--;
+    } else if (this.unknownEntered > 0 && (row.Drawn >= row.Total || copy && row.Copies <= 0)) {
+      // an unknown card that had entered: more of them than the deck had, or a created one though no copy is known there
+      row.Total++;
+      row.Sure++;   // taken off again below: the cards of the deck list stay as sure as they were
+      this.unknownEntered--;
     }
-    // an unknown card that had entered: more of them than the deck had, or a created one though no copy is known there
-    if (this.unknownEntered > 0 && (row.Drawn >= row.Total || copy && row.Copies <= 0)) { row.Total++; this.unknownEntered--; }
     row.Drawn++;
     this.versionLeft(row, 1);
     if (row.Sure > 0) row.Sure--;
@@ -1032,8 +1035,9 @@ export class Tracker {
   private continueFromState(state: any, local: number) {
     this.pastHistoryQueue = state.HistoryQueue;
     this.fullStateInQueue = true;
-    // drawn last first; created ones at the end: the server's number tells of them only when the cards of the deck list are off it
-    const order = (card: any) => card.CreatorCardId !== 0 ? 2 : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
+    // drawn last first; created ones at the end, those we know in the deck before the new ones: the server's number tells of a
+    // new one only when all the others are off it
+    const order = (card: any) => card.CreatorCardId !== 0 ? (this.uidZone.has(card.CardNetUid) ? 2 : 3) : (card.PreviousGameZoneType & ZoneTypeDeck) !== 0 ? 0 : 1;
     const cards = this.stateCards(state).sort((a, b) => order(a) - order(b));
     this.stateOut.clear();
     this.goneBefore = new Map(this.deckRows!.map(r => [r.Id, r.Gone - (this.cameBack.get(r.Id) ?? 0)]));

@@ -21,7 +21,7 @@ RDT is an optional module of the [TESL Reborn Android port](https://github.com/s
 The module is signed. The port checks the signature, file size, hash and version before it runs a download, and refuses anything that doesn't match.
 
 ## Status
-Active development. Current release: 9 (module 0.7.2). Tap the game's own deck icon (the card icon in the right-hand column, yours or the opponent's) to open that side's list, and tap it again to close it, like on PC. The working log is [docs/plan.md](docs/plan.md) (in Russian).
+Active development. Current release: 10 (module 0.8.0). Tap the game's own deck icon (the card icon in the right-hand column, yours or the opponent's) to open that side's list, and tap it again to close it, like on PC. The working log is [docs/plan.md](docs/plan.md) (in Russian).
 
 ## Roadmap
 **Done**
@@ -33,12 +33,14 @@ Active development. Current release: 9 (module 0.7.2). Tap the game's own deck i
 - The lists open from the game's own deck icons (release 7)
 - Banished cards at the end of the game's graveyard lists, as on PC (release 8)
 - Arena: the drafted deck is tracked (release 9)
+- The count goes on after a reconnect or a game restart mid-match (release 10)
+- Deck-wide changes to cards still in the deck, in any game language (release 10; not yet seen in a live match on the phone)
 
 **Next**
 - Mana curve, created / stolen cards
 - Cards that left the deck shown greyed (optional, as on PC)
 - Deck archetypes, opponent profiles and the deck library, as on PC
-- Restoring the count after a game restart mid-match; matches with the debug menu marked
+- Matches with the debug menu marked
 - Match statistics and upload to tesl-decks.com
 
 ---
